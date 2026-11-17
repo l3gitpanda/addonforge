@@ -567,15 +567,45 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   run(`settings = { recycle_label: 'Recycle Bin' }; packages = []; catalog = []; curse.rows = [{ id: 990001, name: 'NetherSuite', installed: false, installable: false, link_reason: 'author' }];
     activeFilter = 'all'; $('installed-filter').value = ''; $('show-ignored').checked = true; busy = false;`);
   const zipCalls = () => invokeCalls.filter((c) => c.command === 'install_zip').map((c) => c.args);
-  const zipAnswer = (command, args) => command === 'install_zip'
-    ? Promise.resolve({ ...zipRow, key: 'k:' + args.path, name: args.path.split(/[\\/]/).pop().replace(/\.zip$/i, '') })
-    : command === 'scan' ? Promise.resolve([]) : Promise.resolve([]);
-  invokeReply = (command, args) => command === 'install_zip' ? Promise.resolve({ ...zipRow }) : command === 'scan' ? Promise.resolve([{ ...zipRow, status: 'unknown' }]) : Promise.resolve([]);
+  const previewCalls = () => invokeCalls.filter((c) => c.command === 'preview_zip').map((c) => c.args);
+  // What preview_zip answers: the same checks as the install, nothing changed.
+  const preview = (path, extra = {}) => ({
+    file: path.split(/[\\/]/).pop(), name: 'NetherSuite', version: '1.2.3', forever: true, sha256: 'abc',
+    folders: [{ name: 'NetherSuite', replaces: null, replaces_unmanaged: false }], ...extra,
+  });
+  /// Answer each preview dialog as it opens until `promise` settles; returns what each one said.
+  async function answering(promise, yes = true) {
+    const seen = [];
+    let settled = false;
+    promise.then(() => { settled = true; }, () => { settled = true; });
+    while (!settled) {
+      await new Promise((r) => setTimeout(r, 0));
+      const button = element(yes ? 'modal-yes' : 'modal-no');
+      if (typeof button.onclick === 'function') {
+        seen.push({ html: element('modal-text').innerHTML, yes: element('modal-yes').textContent });
+        button.onclick();
+      }
+    }
+    await promise;
+    return seen;
+  }
+  const zipAnswer = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
+    : command === 'install_zip' ? Promise.resolve({ ...zipRow, key: 'k:' + args.path, name: args.path.split(/[\\/]/).pop().replace(/\.zip$/i, '') })
+    : Promise.resolve([]);
+  invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
+    : command === 'install_zip' ? Promise.resolve({ ...zipRow })
+    : command === 'scan' ? Promise.resolve([{ ...zipRow, status: 'unknown' }]) : Promise.resolve([]);
   dialogReply = () => Promise.resolve(['C:\\Users\\x\\Downloads\\NetherSuite-1.2.3.zip']);
-  await element('btn-install-zip').onclick();
+  let seen = await answering(element('btn-install-zip').onclick());
   assert.deepEqual(JSON.parse(JSON.stringify(dialogCalls.at(-1).filters)), [{ name: 'Zip archive', extensions: ['zip'] }]);
   assert.equal(dialogCalls.at(-1).directory, false);
-  assert.deepEqual(JSON.parse(JSON.stringify(zipCalls())), [{ path: 'C:\\Users\\x\\Downloads\\NetherSuite-1.2.3.zip', allowNonForever: false }]);
+  // Previewed first, asked, then installed: that file, held to its hash.
+  assert.deepEqual(JSON.parse(JSON.stringify(previewCalls())), [{ path: 'C:\\Users\\x\\Downloads\\NetherSuite-1.2.3.zip' }]);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0].html, /Install <b>NetherSuite<\/b> 1\.2\.3 from <b>NetherSuite-1\.2\.3\.zip<\/b>\?/);
+  assert.match(seen[0].html, /<li>Adds <b>NetherSuite<\/b><\/li>/);
+  assert.equal(seen[0].yes, 'Install');
+  assert.deepEqual(JSON.parse(JSON.stringify(zipCalls())), [{ path: 'C:\\Users\\x\\Downloads\\NetherSuite-1.2.3.zip', allowNonForever: false, sha256: 'abc' }]);
   assert.match(element('toast').textContent, /^Installed NetherSuite 1\.2\.3 from a zip file\. AddonForge won't update it/);
   assert.doesNotMatch(element('toast').className, /bad/);
   assert.equal(run('busy'), false, 'An install from a zip releases the interface');
@@ -600,33 +630,48 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   dialogReply = () => Promise.resolve(null);
   await element('btn-install-zip').onclick();
   assert.equal(invokeCalls.length, beforeCancel);
-  // No Forever TOC: asked first, as for a download; "Install anyway" sends it again with consent.
-  invokeReply = (command, args) => command === 'install_zip'
-    ? (args.allowNonForever ? Promise.resolve({ ...zipRow, name: 'Classic', installed_version: null }) : Promise.reject('NOT_FOREVER'))
+  // What it replaces, and whose it is; a folder AddonForge did not install is said to be deleted. Names are escaped.
+  invokeReply = (command, args) => command === 'preview_zip'
+    ? Promise.resolve(preview(args.path, { folders: [
+        { name: 'Bag<x>', replaces: 'Bagger, not installed by AddonForge', replaces_unmanaged: true },
+        { name: 'NetherSuite', replaces: 'NetherSuite installed by AddonForge from GitHub', replaces_unmanaged: false },
+      ] }))
     : Promise.resolve([]);
-  const asking = run(`installZips(['D:/zips/Classic.zip'])`);
-  await new Promise((r) => setTimeout(r, 0));
-  assert.match(element('modal-text').innerHTML, /<b>Classic\.zip<\/b> has no Forever TOC/);
-  element('modal-yes').onclick();
-  await asking;
-  assert.deepEqual(zipCalls().slice(-2).map((a) => a.allowNonForever), [false, true]);
-  assert.match(element('toast').textContent, /^Installed Classic from a zip file/);
-  // Declining installs nothing and says nothing more.
   element('toast').textContent = '';
-  const declining = run(`installZips(['D:/zips/Classic.zip'])`);
-  await new Promise((r) => setTimeout(r, 0));
-  element('modal-no').onclick();
-  await declining;
-  assert.equal(zipCalls().at(-1).allowNonForever, false);
+  let installsBefore = zipCalls().length;
+  seen = await answering(run(`installZips(['D:/zips/Both.zip'])`), false);
+  assert.match(seen[0].html, /Replaces <b>Bag&lt;x&gt;<\/b> <span class="muted">\(now: Bagger, not installed by AddonForge\)\. The folder there now is deleted, not moved to the Recycle Bin\.<\/span>/);
+  assert.match(seen[0].html, /Replaces <b>NetherSuite<\/b> <span class="muted">\(now: NetherSuite installed by AddonForge from GitHub\)\.<\/span>/);
+  assert.doesNotMatch(seen[0].html, /<x>/);
+  // Declining installs nothing and says nothing more.
+  assert.equal(zipCalls().length, installsBefore, 'declined at the preview: no install');
   assert.equal(element('toast').textContent, '');
-  // A zip the core refuses says why, in the app's words.
-  invokeReply = (command) => command === 'install_zip'
+  // No Forever TOC: said in the same question, and "Install anyway" is the consent.
+  invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path, { name: 'Classic', version: '', forever: false }))
+    : command === 'install_zip' ? Promise.resolve({ ...zipRow, name: 'Classic', installed_version: null })
+    : Promise.resolve([]);
+  seen = await answering(run(`installZips(['D:/zips/Classic.zip'])`));
+  assert.match(seen[0].html, /no Forever TOC/);
+  assert.equal(seen[0].yes, 'Install anyway');
+  assert.equal(zipCalls().at(-1).allowNonForever, true);
+  assert.match(element('toast').textContent, /^Installed Classic from a zip file/);
+  // A zip the preview refuses says why, in the app's words, and asks nothing.
+  invokeReply = (command) => command === 'preview_zip'
     ? Promise.reject('SAFETY: refused, the zip contains an executable file (Evil/helper.exe) which no WoW addon needs')
     : Promise.resolve([]);
-  await run(`installZips(['D:/zips/Evil.zip'])`);
+  installsBefore = zipCalls().length;
+  seen = await answering(run(`installZips(['D:/zips/Evil.zip'])`));
+  assert.equal(seen.length, 0, 'nothing to ask');
+  assert.equal(zipCalls().length, installsBefore);
   assert.match(element('toast').textContent, /^Not installed: Evil\.zip: Refused for safety: the zip contains an executable file/);
   assert.match(element('toast').className, /bad/);
   assert.equal(run('busy'), false);
+  // The file changed between the preview and the install: the core refuses it.
+  invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
+    : command === 'install_zip' ? Promise.reject('Swap.zip changed after its preview, so nothing was installed. Install it again to see what it holds now.')
+    : Promise.resolve([]);
+  await answering(run(`installZips(['D:/zips/Swap.zip'])`));
+  assert.match(element('toast').textContent, /Not installed: Swap\.zip: Swap\.zip changed after its preview/);
 
   // Dragging files over the window: the overlay shows only when a zip is among them.
   let dropShown = null;
@@ -638,12 +683,13 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   assert.equal(dropShown, true);
   tauriListeners['tauri://drag-leave']({ payload: null });
   assert.equal(dropShown, false);
-  // A drop installs the zips, one after another, and leaves everything else alone.
+  // A drop previews and installs the zips, one after another, and leaves everything else alone.
   invokeReply = zipAnswer;
   const dropStart = zipCalls().length;
   dropShown = true;
-  await tauriListeners['tauri://drag-drop']({ payload: { paths: ['C:/x/notes.txt', 'C:/x/Pack.ZIP', 'C:/x/Other.zip'], position: { x: 1, y: 1 } } });
+  seen = await answering(tauriListeners['tauri://drag-drop']({ payload: { paths: ['C:/x/notes.txt', 'C:/x/Pack.ZIP', 'C:/x/Other.zip'], position: { x: 1, y: 1 } } }));
   assert.equal(dropShown, false);
+  assert.equal(seen.length, 2, 'one question per zip');
   assert.deepEqual(zipCalls().slice(dropStart).map((a) => a.path), ['C:/x/Pack.ZIP', 'C:/x/Other.zip']);
   assert.match(element('toast').textContent, /^Installed 2 addons from zip files\. AddonForge won't update them\. 1 file was not a \.zip and left alone/);
   assert.doesNotMatch(element('toast').className, /bad/);

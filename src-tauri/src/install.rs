@@ -620,24 +620,7 @@ pub fn place_planned<T>(
             .map(|entry| entry.map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()))
             .collect::<std::io::Result<_>>()?;
         // Resolve every final target before moving any installed folder aside.
-        let mut targets: HashSet<String> = HashSet::new();
-        let sources: Vec<Found> = addon_dirs(&extract_dir)?
-            .into_iter()
-            .map(|src| {
-                let original = src.file_name().ok_or_else(|| anyhow!("bad folder name"))?
-                    .to_string_lossy().to_string();
-                let name = canonical_name(&src).unwrap_or(original);
-                // A file called just `.toc` gives an empty name, which would point at AddOns itself.
-                if name.is_empty() || name.starts_with('.') || name.contains("..") || unsafe_name(&name) {
-                    anyhow::bail!("refusing suspicious folder name {name:?}");
-                }
-                // Two folders landing on one name: the second would replace the first.
-                if !targets.insert(name.to_ascii_lowercase()) {
-                    anyhow::bail!("the archive has two addon folders named {name}; refusing to guess which one is meant");
-                }
-                Ok((src, name))
-            })
-            .collect::<anyhow::Result<_>>()?;
+        let sources = found_folders(&extract_dir)?;
         let (protected_folders, planned) = plan(&sources)?;
         for (_, name) in &sources {
             let lower = name.to_ascii_lowercase();
@@ -689,6 +672,54 @@ pub fn place_planned<T>(
     // Leave the tmp root tidy if empty.
     let _ = fs::remove_dir(addons_dir.join(TMP_DIR));
     result
+}
+
+/// The addon folders in an extracted archive and the names they will be
+/// installed as, with every name checked: nothing empty, hidden, odd to
+/// Windows, or two folders landing on one name.
+fn found_folders(extract_dir: &Path) -> anyhow::Result<Vec<Found>> {
+    let mut targets: HashSet<String> = HashSet::new();
+    addon_dirs(extract_dir)?
+        .into_iter()
+        .map(|src| {
+            let original = src.file_name().ok_or_else(|| anyhow!("bad folder name"))?.to_string_lossy().to_string();
+            let name = canonical_name(&src).unwrap_or(original);
+            // A file called just `.toc` gives an empty name, which would point at AddOns itself.
+            if name.is_empty() || name.starts_with('.') || name.contains("..") || unsafe_name(&name) {
+                anyhow::bail!("refusing suspicious folder name {name:?}");
+            }
+            // Two folders landing on one name: the second would replace the first.
+            if !targets.insert(name.to_ascii_lowercase()) {
+                anyhow::bail!("the archive has two addon folders named {name}; refusing to guess which one is meant");
+            }
+            Ok((src, name))
+        })
+        .collect()
+}
+
+/// Look inside a zip the way an install would, and change nothing: the same
+/// extraction limits, safety scan and folder-name checks, in a scratch folder
+/// under `work_root` that is removed afterwards. `look` sees the folders while
+/// they are on disk (to read their TOCs).
+pub fn inspect<T>(zip_path: &Path, work_root: &Path, look: impl FnOnce(&[Found]) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let work = work_root.join(format!("inspect-{}", unique()));
+    fs::create_dir_all(&work)?;
+    let result = (|| {
+        let mut archive = zip::ZipArchive::new(fs::File::open(zip_path)?).context("not a valid zip")?;
+        extract_limited(&mut archive, &work).context("extract failed")?;
+        safety_scan(&work)?;
+        look(&found_folders(&work)?)
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+/// SHA-256 of a file, read in pieces. Lowercase hex.
+pub fn sha256_file(path: &Path) -> anyhow::Result<String> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Delete the given addon folders (used by "Remove").

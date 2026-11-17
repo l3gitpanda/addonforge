@@ -9,6 +9,23 @@ upstream's later changes merged through `73fdbd5` (13 November 2026).
 
 ### Added
 
+- **A zip is previewed before it is installed.** Install from zip (or a
+  drop) first looks inside the zip with the same checks as the install and
+  changes nothing, then asks: the addon and version, each folder it adds or
+  replaces, and what is there now ("installed by AddonForge from GitHub",
+  "installed from a zip file", or "not installed by AddonForge", which is
+  deleted, not recycled, and the question says so). A zip with no Forever TOC
+  is asked about in the same question. The install is held to the previewed
+  file by its SHA-256 and refuses one that changed in between.
+  `addonforge --cli preview-zip <file.zip>` prints the same.
+- **How often to check for updates** (Settings, Network): each time
+  AddonForge opens, as before, or at most every 6 hours, 12 hours, once a
+  day or once a week. Within the interval a launch asks nothing and says
+  when the next check is; while the app stays open it checks again once the
+  interval has passed, and speaks up only when it finds an update.
+- **Byte counts in the network activity list**: each request shows how much
+  was actually read from it, and each kind of request a running total.
+
 - **From upstream: addons installed by the CurseForge app are recognised.**
   A folder with no catalogue entry, no id in its TOC and no source is matched
   by its CurseForge fingerprint (a hash of the files the addon loads), all
@@ -113,6 +130,10 @@ upstream's later changes merged through `73fdbd5` (13 November 2026).
 ### Security
 
 From the Phase One audit; details and the open items in `docs/AUDIT.md`.
+
+- **Icon files in addon folders are decoded within limits** (AUDIT O7): a
+  few bytes declaring a huge TGA, PNG or BLP image are refused before
+  anything that size is allocated.
 
 - **Downloads are checked against the hash their source publishes** (AUDIT
   O2): CurseForge's SHA-1, GitHub's SHA-256, WoWInterface's MD5. The file is

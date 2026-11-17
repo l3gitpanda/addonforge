@@ -1178,15 +1178,36 @@ $("btn-gh-install").onclick = () => installGithub(false);
 const isZip = (path) => /\.zip$/i.test(String(path || ""));
 const fileName = (path) => String(path || "").split(/[\\/]/).pop();
 
-/// One zip. Asks "install anyway?" when it has no Forever TOC, like a download.
-async function installZipFile(path, allowNonForever = false) {
+/// What installing a zip would do, from `preview_zip`, as the question asked
+/// before anything moves. Every name comes from the zip, so all of it is escaped.
+function zipPreviewHtml(p) {
+  const rows = p.folders
+    .map((f) => {
+      if (!f.replaces) return `<li>Adds <b>${esc(f.name)}</b></li>`;
+      const deleted = f.replaces_unmanaged ? " The folder there now is deleted, not moved to the Recycle Bin." : "";
+      return `<li>Replaces <b>${esc(f.name)}</b> <span class="muted">(now: ${esc(f.replaces)}).${deleted}</span></li>`;
+    })
+    .join("");
+  const version = p.version ? ` ${esc(p.version)}` : "";
+  const notForever = p.forever ? "" : `<p class="warn">It has no Forever TOC. It may still work, or it may error in game.</p>`;
+  return `<p>Install <b>${esc(p.name)}</b>${version} from <b>${esc(p.file)}</b>?</p><ul class="zip-plan">${rows}</ul>${notForever}<p class="muted">AddonForge won't update it: a newer zip installs the same way.</p>`;
+}
+
+/// One zip: look inside first (the same checks as the install, nothing
+/// changed), say what it would add or replace, and install only that file.
+async function installZipFile(path) {
+  let preview;
   try {
-    return { package: await invoke("install_zip", { path, allowNonForever }) };
+    preview = await invoke("preview_zip", { path });
   } catch (err) {
-    if (String(err) === "NOT_FOREVER") {
-      const ok = await confirmModal(`<p><b>${esc(fileName(path))}</b> has no Forever TOC.</p><p class="muted">It may still work, or it may error in game. Install it anyway?</p>`, "Install anyway");
-      return ok ? installZipFile(path, true) : { skipped: true };
-    }
+    return { error: explainError(err) };
+  }
+  const ok = await confirmModal(zipPreviewHtml(preview), preview.forever ? "Install" : "Install anyway");
+  if (!ok) return { skipped: true };
+  try {
+    // The answer to "no Forever TOC" was the question above; the hash holds the install to the previewed file.
+    return { package: await invoke("install_zip", { path, allowNonForever: !preview.forever, sha256: preview.sha256 }) };
+  } catch (err) {
     return { error: explainError(err) };
   }
 }
@@ -1231,7 +1252,7 @@ async function installZips(paths) {
   } else if (done.length) parts.push(`Installed ${done.length} addons from zip files. AddonForge won't update them`);
   if (failed.length) parts.push(`Not installed: ${failed.join("; ")}`);
   if (others) parts.push(`${others} file${others === 1 ? " was" : "s were"} not a .zip and left alone`);
-  if (!parts.length) return; // the only zip was declined at "install anyway?"
+  if (!parts.length) return; // every zip was declined at its preview
   const msg = parts.join(". ");
   toast(done.length ? svfixReminder(msg) : msg, failed.length > 0 || (!done.length && others > 0));
 }
