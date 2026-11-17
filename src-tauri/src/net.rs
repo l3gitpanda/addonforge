@@ -17,6 +17,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -382,6 +383,32 @@ pub struct Entry {
     pub outcome: String,
     /// Where a redirect went, why a request was refused, or how it failed.
     pub detail: String,
+    /// Bytes of the reply's body read so far (filled in when the list is taken).
+    pub bytes: u64,
+    /// The live count behind `bytes`, for a reply that was received.
+    #[serde(skip)]
+    received: Option<Arc<AtomicU64>>,
+}
+
+/// Counts the bytes read from one reply's body, for its activity entry and its
+/// purpose's total. The gate puts one in each reply it lets through; the two
+/// places bodies are read (`read_capped`, `install::download`) add to it.
+#[derive(Clone)]
+pub struct ByteCounter {
+    entry: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+}
+
+impl ByteCounter {
+    pub fn add(&self, n: usize) {
+        self.entry.fetch_add(n as u64, Ordering::Relaxed);
+        self.total.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// The counter the gate put in `resp`, if it came through the gate.
+    pub fn of(resp: &reqwest::Response) -> Option<ByteCounter> {
+        resp.extensions().get::<ByteCounter>().cloned()
+    }
 }
 
 #[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -403,6 +430,8 @@ pub struct PurposeCount {
     pub purpose: Purpose,
     #[serde(flatten)]
     pub count: Count,
+    /// Bytes of reply bodies read since the app started.
+    pub bytes: u64,
 }
 
 /// What the Network section shows.
@@ -442,6 +471,8 @@ struct Shared {
     policy: RwLock<Policy>,
     hosts: Hosts,
     activity: Mutex<Activity>,
+    /// Bytes read per purpose since the app started; entries drop off, these do not.
+    received: [Arc<AtomicU64>; PURPOSES],
 }
 
 impl Shared {
@@ -454,6 +485,25 @@ impl Shared {
     }
 
     fn record(&self, purpose: Purpose, url: &reqwest::Url, outcome: &str, detail: impl Into<String>, refused: bool) {
+        self.push(purpose, url, outcome, detail, refused, None);
+    }
+
+    /// A reply that came back: listed, with a counter for the bytes read from it.
+    fn record_reply(&self, purpose: Purpose, url: &reqwest::Url, status: &str) -> ByteCounter {
+        let counter = ByteCounter { entry: Arc::default(), total: self.received[purpose as usize].clone() };
+        self.push(purpose, url, status, "", false, Some(counter.entry.clone()));
+        counter
+    }
+
+    fn push(
+        &self,
+        purpose: Purpose,
+        url: &reqwest::Url,
+        outcome: &str,
+        detail: impl Into<String>,
+        refused: bool,
+        received: Option<Arc<AtomicU64>>,
+    ) {
         let entry = Entry {
             at: now_ms(),
             purpose,
@@ -461,6 +511,8 @@ impl Shared {
             path: short_path(url),
             outcome: outcome.to_string(),
             detail: detail.into(),
+            bytes: 0,
+            received,
         };
         let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
         let count = &mut activity.counts[purpose as usize];
@@ -492,7 +544,12 @@ impl Net {
 
     fn with_hosts(policy: Policy, hosts: Hosts) -> Self {
         Net {
-            shared: Arc::new(Shared { policy: RwLock::new(policy), hosts, activity: Mutex::default() }),
+            shared: Arc::new(Shared {
+                policy: RwLock::new(policy),
+                hosts,
+                activity: Mutex::default(),
+                received: Default::default(),
+            }),
             clients: Default::default(),
         }
     }
@@ -530,10 +587,19 @@ impl Net {
         let activity = self.shared.activity.lock().unwrap_or_else(|e| e.into_inner());
         Snapshot {
             policy: self.policy(),
-            entries: activity.entries.iter().rev().cloned().collect(),
+            entries: activity
+                .entries
+                .iter()
+                .rev()
+                .map(|e| Entry { bytes: e.received.as_ref().map_or(0, |b| b.load(Ordering::Relaxed)), ..e.clone() })
+                .collect(),
             counts: Purpose::ALL
                 .iter()
-                .map(|&purpose| PurposeCount { purpose, count: activity.counts[purpose as usize] })
+                .map(|&purpose| PurposeCount {
+                    purpose,
+                    count: activity.counts[purpose as usize],
+                    bytes: self.shared.received[purpose as usize].load(Ordering::Relaxed),
+                })
                 .filter(|c| c.count != Count::default())
                 .collect(),
         }
@@ -635,8 +701,9 @@ impl Request<'_> {
             return Err(Refused { purpose: self.purpose, host, reason }.into());
         }
         match builder.send().await {
-            Ok(resp) => {
-                shared.record(self.purpose, resp.url(), resp.status().as_str(), "", false);
+            Ok(mut resp) => {
+                let counter = shared.record_reply(self.purpose, resp.url(), resp.status().as_str());
+                resp.extensions_mut().insert(counter);
                 Ok(resp)
             }
             Err(e) => {
@@ -689,8 +756,12 @@ pub async fn read_capped(mut resp: reqwest::Response, limit: usize) -> anyhow::R
     if resp.content_length().is_some_and(|n| n > limit as u64) {
         anyhow::bail!("reply is larger than the {} limit", size_label(limit));
     }
+    let counter = ByteCounter::of(&resp);
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
+        if let Some(c) = &counter {
+            c.add(chunk.len());
+        }
         if out.len() + chunk.len() > limit {
             anyhow::bail!("reply is larger than the {} limit", size_label(limit));
         }
@@ -1027,6 +1098,27 @@ mod gate_tests {
         assert_eq!((e.purpose, e.host.as_str(), e.path.as_str(), e.outcome.as_str()), (Purpose::GitHub, "127.0.0.1", "/repos/o/r", "200"));
         assert_eq!(snap.counts.len(), 1);
         assert_eq!(snap.counts[0].count, Count { sent: 1, refused: 0 });
+    }
+
+    #[test]
+    fn the_bytes_read_from_a_reply_are_counted() {
+        let (port, server) = serve(|_| vec![ok("hello world"), ok("unread")]);
+        let net = Net::for_tests(&["127.0.0.1"]);
+        run(async {
+            let resp = net.get(Purpose::Catalogue, format!("http://127.0.0.1:{port}/a")).send().await.unwrap();
+            assert_eq!(read_capped(resp, 1024).await.unwrap(), b"hello world");
+            // A reply whose body is never read counts nothing.
+            let _unread = net.get(Purpose::Catalogue, format!("http://127.0.0.1:{port}/b")).send().await.unwrap();
+        });
+        assert_eq!(server.join().unwrap(), 2);
+        let snap = net.snapshot();
+        let bytes: Vec<(String, u64)> = snap.entries.iter().rev().map(|e| (e.path.clone(), e.bytes)).collect();
+        assert_eq!(bytes, [("/a".to_string(), 11), ("/b".to_string(), 0)]);
+        assert_eq!(snap.counts[0].bytes, 11);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["entries"][1]["bytes"], 11);
+        assert_eq!(json["counts"][0]["bytes"], 11);
+        assert!(json["entries"][1].get("received").is_none(), "the live counter stays inside the app");
     }
 
     #[test]

@@ -258,6 +258,7 @@ pub async fn download(
     if resp.content_length().is_some_and(|n| n > MAX_DOWNLOAD) {
         anyhow::bail!("download is larger than 512 MB; refusing");
     }
+    let counter = crate::net::ByteCounter::of(&resp);
     let written = async {
         let mut file = fs::File::create(&path)?;
         let mut stream = resp.bytes_stream();
@@ -265,6 +266,9 @@ pub async fn download(
         let mut running = expect.map(Running::new);
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
+            if let Some(c) = &counter {
+                c.add(chunk.len());
+            }
             total += chunk.len() as u64;
             if total > MAX_DOWNLOAD {
                 anyhow::bail!("download exceeded 512 MB; refusing");

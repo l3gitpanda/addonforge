@@ -1304,19 +1304,29 @@ const PURPOSE_LABEL = {
 };
 const purposeLabel = (p) => PURPOSE_LABEL[p] || p;
 
+/// Bytes for people: "512 B", "3.4 KB", "48 KB", "4.4 MB".
+function formatBytes(n) {
+  if (!n) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
 function renderActivity(snap) {
   const counts = snap?.counts || [];
   const sent = counts.reduce((n, c) => n + c.sent, 0);
   const refused = counts.reduce((n, c) => n + c.refused, 0);
+  const bytes = counts.reduce((n, c) => n + (c.bytes || 0), 0);
   $("net-activity-sum").textContent = counts.length
-    ? `${sent} sent, ${refused} refused: ` + counts.map((c) => `${purposeLabel(c.purpose)} ${c.sent}${c.refused ? ` (${c.refused} refused)` : ""}`).join(" · ")
+    ? `${sent} sent, ${refused} refused, ${formatBytes(bytes)} received: ` +
+      counts.map((c) => `${purposeLabel(c.purpose)} ${c.sent}${c.bytes ? ` (${formatBytes(c.bytes)})` : ""}${c.refused ? `, ${c.refused} refused` : ""}`).join(" · ")
     : "Nothing sent or refused yet.";
   $("net-activity-list").innerHTML = (snap?.entries || [])
     .slice(0, 150)
     .map((e) => {
       const time = new Date(e.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
       const cls = e.outcome === "refused" ? "refused" : e.outcome === "failed" || /^[45]/.test(e.outcome) ? "failed" : "";
-      return `<div class="net-row ${cls}"><span class="t">${esc(time)}</span><span class="p">${esc(purposeLabel(e.purpose))}</span><span class="u" title="${esc(e.host + e.path)}">${esc(e.host)}<span class="muted">${esc(e.path)}</span></span><span class="o">${esc(e.outcome)}${e.detail ? ` <span class="muted">${esc(e.detail)}</span>` : ""}</span></div>`;
+      return `<div class="net-row ${cls}"><span class="t">${esc(time)}</span><span class="p">${esc(purposeLabel(e.purpose))}</span><span class="u" title="${esc(e.host + e.path)}">${esc(e.host)}<span class="muted">${esc(e.path)}</span></span><span class="b">${e.bytes ? esc(formatBytes(e.bytes)) : ""}</span><span class="o">${esc(e.outcome)}${e.detail ? ` <span class="muted">${esc(e.detail)}</span>` : ""}</span></div>`;
     })
     .join("");
 }

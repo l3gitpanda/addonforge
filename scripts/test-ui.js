@@ -730,14 +730,18 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   // The activity list: escaped, newest first as the core sends it, refusals marked.
   run(`renderActivity({ entries: [
       { at: 0, purpose: 'images', host: 'evil.example', path: '/<img src=x>', outcome: 'refused', detail: 'host not allowed' },
-      { at: 0, purpose: 'github', host: 'github.com', path: '/o/r/releases/latest/download/release.json', outcome: '302', detail: 'redirected to release-assets.githubusercontent.com' }
-    ], counts: [{ purpose: 'github', sent: 2, refused: 0 }, { purpose: 'images', sent: 0, refused: 1 }] })`);
+      { at: 0, purpose: 'github', host: 'github.com', path: '/o/r/releases/latest/download/release.json', outcome: '302', detail: 'redirected to release-assets.githubusercontent.com', bytes: 0 },
+      { at: 0, purpose: 'github', host: 'release-assets.githubusercontent.com', path: '/a.zip', outcome: '200', detail: '', bytes: 4614000 }
+    ], counts: [{ purpose: 'github', sent: 2, refused: 0, bytes: 4614000 }, { purpose: 'images', sent: 0, refused: 1, bytes: 0 }] })`);
   const activity = element('net-activity-list').innerHTML;
   assert.match(activity, /\/&lt;img src=x&gt;/);
   assert.doesNotMatch(activity, /<img/);
   assert.match(activity, /net-row refused/);
   assert.ok(activity.indexOf('evil.example') < activity.indexOf('github.com'));
-  assert.equal(element('net-activity-sum').textContent, '2 sent, 1 refused: GitHub 2 · Images 0 (1 refused)');
+  assert.match(activity, /<span class="b">4\.4 MB<\/span>/, 'a reply shows how much was read from it');
+  assert.match(activity, /<span class="b"><\/span><span class="o">302/, 'a redirect read nothing and shows no size');
+  assert.equal(element('net-activity-sum').textContent, '2 sent, 1 refused, 4.4 MB received: GitHub 2 (4.4 MB) · Images 0, 1 refused');
+  assert.deepEqual(['0 B', '512 B', '3.4 KB', '48 KB', '1.5 MB'], [0, 512, 3482, 49152, 1572864].map((n) => run(`formatBytes(${n})`)));
   run(`renderActivity({ entries: [], counts: [] })`);
   assert.equal(element('net-activity-sum').textContent, 'Nothing sent or refused yet.');
 
