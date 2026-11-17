@@ -61,6 +61,23 @@ pub struct AppState {
     /// older files, which then keep every switch on.
     #[serde(default)]
     pub network: crate::net::Policy,
+    /// How often the automatic update check runs, in hours: 0 is every time
+    /// the app opens (as before), otherwise at most once per interval, and
+    /// again while the app stays open once the interval has passed.
+    #[serde(default)]
+    pub check_every_hours: u32,
+    /// When an update check last ran (seconds since 1970); 0 for never.
+    #[serde(default)]
+    pub last_update_check: u64,
+}
+
+/// The intervals Settings offers for the automatic check, in hours.
+pub const CHECK_INTERVALS: [u32; 5] = [0, 6, 12, 24, 168];
+
+/// Is an automatic check due? Always with no interval; otherwise once the
+/// interval has passed since the last check (or a clock that went backwards).
+pub fn check_due(every_hours: u32, last_check: u64, now: u64) -> bool {
+    every_hours == 0 || last_check > now || now - last_check >= u64::from(every_hours) * 3600
 }
 
 pub fn now_secs() -> u64 {
@@ -173,6 +190,19 @@ mod recovery_tests {
             assert!(saved.contains("_forever_"), "{file} still holds the settings");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_automatic_check_is_due_once_its_interval_has_passed() {
+        let now = 1_800_000_000;
+        assert!(check_due(0, now, now), "no interval: every launch");
+        assert!(check_due(6, 0, now), "never checked");
+        assert!(!check_due(6, now - 5 * 3600, now));
+        assert!(check_due(6, now - 6 * 3600, now));
+        assert!(!check_due(168, now - 6 * 24 * 3600, now));
+        assert!(check_due(24, now + 3600, now), "a last check in the future (clock changed) does not block checks");
+        let old: AppState = serde_json::from_str("{}").unwrap();
+        assert_eq!((old.check_every_hours, old.last_update_check), (0, 0), "older files keep checking at every launch");
     }
 
     #[test]

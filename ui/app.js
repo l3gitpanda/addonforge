@@ -473,19 +473,67 @@ async function rescan(keepStatus = false) {
   }
 }
 
-/// The check the app runs by itself when it opens. Switched off, or in offline
-/// mode, it asks nothing and says so. True when it ran.
-async function launchCheck() {
+/// How often the automatic check runs (hours; 0 = each time the app opens).
+const checkEvery = () => Number(settings?.check_every_hours) || 0;
+/// When the last check ran, in ms since 1970 (0 = never).
+const lastCheckMs = () => (Number(settings?.last_update_check) || 0) * 1000;
+const HOUR = 3600 * 1000;
+
+/// A time for the "last checked" line: just the time today, else the weekday too.
+function clockText(ms) {
+  const d = new Date(ms);
+  const time = { hour: "2-digit", minute: "2-digit" };
+  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString([], time) : d.toLocaleString([], { weekday: "short", ...time });
+}
+
+/// Is an automatic check due? The same rule as `state::check_due` in the core, which decides.
+function checkDue(now = Date.now()) {
+  const every = checkEvery();
+  const last = lastCheckMs();
+  return every === 0 || last > now || now - last >= every * HOUR;
+}
+
+/// The check the app runs by itself: when it opens and, with an interval set,
+/// again while it stays open. Switched off, offline, or not due yet, it asks
+/// nothing and says so. True when it ran.
+async function autoCheck({ atLaunch = false } = {}) {
   const net = settings?.network;
   if (net?.offline || net?.launch_check === false) {
     $("last-checked").textContent = net.offline ? "Offline mode: not checked" : "Not checked at launch (Settings, Network)";
     return false;
   }
-  await checkUpdates(true);
+  if (!checkDue()) {
+    $("last-checked").textContent = `Checked ${clockText(lastCheckMs())}; next check after ${clockText(lastCheckMs() + checkEvery() * HOUR)}`;
+    scheduleAutoCheck();
+    return false;
+  }
+  // A check that runs while the app stays open speaks up only when it finds something.
+  await checkUpdates(true, { quiet: !atLaunch });
   return true;
 }
+const launchCheck = () => autoCheck({ atLaunch: true });
 
-async function checkUpdates(atLaunch = false) {
+let autoCheckTimer = null;
+/// With an interval set, check again once it has passed, while the app stays open.
+function scheduleAutoCheck() {
+  clearTimeout(autoCheckTimer);
+  autoCheckTimer = null;
+  const net = settings?.network;
+  if (!checkEvery() || !net || net.offline || net.launch_check === false) return;
+  const wait = Math.max(lastCheckMs() + checkEvery() * HOUR - Date.now(), 60 * 1000);
+  autoCheckTimer = setTimeout(runScheduledCheck, Math.min(wait, 2 ** 31 - 1));
+}
+
+async function runScheduledCheck() {
+  // Something else is running (an install, a check by hand): try again in a minute.
+  if (busy) {
+    autoCheckTimer = setTimeout(runScheduledCheck, 60 * 1000);
+    return;
+  }
+  await autoCheck();
+}
+
+async function checkUpdates(automatic = false, { quiet = false } = {}) {
   setBusy(true);
   $("btn-check").innerHTML = '<span class="spinner"></span> Checking…';
   packages.forEach((p) => {
@@ -493,14 +541,21 @@ async function checkUpdates(atLaunch = false) {
   });
   renderInstalled();
   try {
-    // Only a real `true` is the launch check: the core expects a boolean.
-    packages = await invoke("check_updates", { atLaunch: atLaunch === true });
+    // Only a real `true` is an automatic check: the core expects a boolean.
+    packages = await invoke("check_updates", { automatic: automatic === true });
     $("last-checked").textContent = `Checked at ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
     renderInstalled();
     const n = packages.filter((p) => p.status === "update" && !p.ignored && !p.pinned).length;
     const unchecked = packages.filter((p) => !p.ignored && p.status !== "ok" && p.status !== "update").length;
+    if (settings && !settings.network?.offline) {
+      // The core recorded the check; keep this copy in step for the next one.
+      settings.last_update_check = Math.floor(Date.now() / 1000);
+      scheduleAutoCheck();
+    }
     if (settings?.network?.offline) toast("Offline mode is on, so nothing was checked.");
-    else toast(n ? `${n} update${n === 1 ? "" : "s"} available` : unchecked ? `Check complete. ${unchecked} addon${unchecked === 1 ? " could" : "s could"} not be verified.` : "All checked addons are up to date");
+    else if (quiet && !n) {
+      // A background check that found nothing says nothing.
+    } else toast(n ? `${n} update${n === 1 ? "" : "s"} available` : unchecked ? `Check complete. ${unchecked} addon${unchecked === 1 ? " could" : "s could"} not be verified.` : "All checked addons are up to date");
   } catch (err) {
     toast(String(err), true);
   } finally {
@@ -583,7 +638,7 @@ $("livehint-skip").onclick = async () => {
   try { await invoke("dismiss_live_hint", { path: liveHintPath }); } catch (_) {}
 };
 
-// Through a wrapper: the click event must not reach `atLaunch`.
+// Through a wrapper: the click event must not reach `automatic`.
 $("btn-check").onclick = () => checkUpdates();
 $("btn-rescan").onclick = () => rescan();
 $("btn-update-all").onclick = updateAll;
@@ -1224,6 +1279,7 @@ async function loadSettings() {
   $("state-file").textContent = settings.state_file;
   $("install-path").value = settings.install_path || "";
   $("pref-prerelease").checked = !!settings.allow_prerelease;
+  $("pref-check-every").value = String(settings.check_every_hours || 0);
   $("pref-autoupdate").checked = !!settings.auto_update;
   $("catalog-info").textContent = settings.catalog_count
     ? `${settings.catalog_count} addons · ${CATALOG_SOURCE[settings.catalog_source] || "built-in copy (GitHub copy unreachable)"}${settings.catalog_updated ? " · " + settings.catalog_updated : ""}`
@@ -1294,6 +1350,8 @@ async function saveNetwork() {
     for (const [id] of NET_SWITCHES) $(id).disabled = false;
     renderNetwork();
   }
+  // Offline mode or the automatic check switched on or off: start or stop the timer.
+  scheduleAutoCheck();
   await loadActivity();
 }
 for (const [id] of NET_SWITCHES) $(id).onchange = saveNetwork;
@@ -1494,6 +1552,24 @@ async function savePreference(id, field, argument) {
 }
 $("pref-autoupdate").onchange = () => savePreference("pref-autoupdate", "auto_update", "autoUpdate");
 $("pref-prerelease").onchange = () => savePreference("pref-prerelease", "allow_prerelease", "allowPrerelease");
+
+/// How often the automatic check runs. Saved, then the next one is scheduled from it.
+$("pref-check-every").onchange = async () => {
+  const select = $("pref-check-every");
+  const previous = String(checkEvery());
+  const hours = Number(select.value);
+  select.disabled = true;
+  try {
+    await invoke("set_prefs", { checkEveryHours: hours });
+    if (settings) settings.check_every_hours = hours;
+    scheduleAutoCheck();
+  } catch (err) {
+    select.value = previous;
+    toast(String(err), true);
+  } finally {
+    select.disabled = false;
+  }
+};
 
 $("btn-backup-wtf").onclick = async () => {
   if (busy) return;

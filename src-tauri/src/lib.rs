@@ -900,6 +900,10 @@ struct Settings {
     recycle_label: String,
     /// Offline mode and the network switches.
     network: net::Policy,
+    /// How often the automatic update check runs (hours; 0 = each launch).
+    check_every_hours: u32,
+    /// When an update check last ran, in seconds since 1970 (0 = never).
+    last_update_check: u64,
 }
 
 #[tauri::command]
@@ -930,6 +934,8 @@ async fn get_settings(app: State<'_, Shared>) -> Result<Settings, String> {
         self_update: selfupdate::enabled(),
         recycle_label: recycle::label().into(),
         network: st.network.clone(),
+        check_every_hours: st.check_every_hours,
+        last_update_check: st.last_update_check,
     })
 }
 
@@ -1077,8 +1083,22 @@ async fn set_install_path(app: State<'_, Shared>, path: String) -> Result<WowIns
 }
 
 #[tauri::command]
-async fn set_prefs(app: State<'_, Shared>, allow_prerelease: Option<bool>, auto_update: Option<bool>) -> Result<(), String> {
+async fn set_prefs(
+    app: State<'_, Shared>,
+    allow_prerelease: Option<bool>,
+    auto_update: Option<bool>,
+    check_every_hours: Option<u32>,
+) -> Result<(), String> {
+    if let Some(h) = check_every_hours {
+        if !state::CHECK_INTERVALS.contains(&h) {
+            return Err(format!("{h} hours is not one of the check intervals Settings offers"));
+        }
+    }
     change_settings(&app, |st| {
+        if let Some(v) = check_every_hours {
+            st.check_every_hours = v;
+            logi!("check_every_hours = {v}");
+        }
         if let Some(v) = allow_prerelease {
             st.allow_prerelease = v;
             logi!("allow_prerelease = {v}");
@@ -1230,10 +1250,20 @@ async fn scan(app: State<'_, Shared>) -> Result<Vec<Package>, String> {
 /// `at_launch`: the check the app runs by itself when it opens, which the user
 /// can switch off (Settings, Network). Asked for by hand, it always runs.
 #[tauri::command]
-async fn check_updates(app: State<'_, Shared>, at_launch: Option<bool>) -> Result<Vec<Package>, String> {
-    if at_launch.unwrap_or(false) && !app.net.policy().launch_check {
-        logi!("check at launch is switched off");
-        return scan_packages(&app).await;
+async fn check_updates(app: State<'_, Shared>, automatic: Option<bool>) -> Result<Vec<Package>, String> {
+    if automatic.unwrap_or(false) {
+        let (every, last) = {
+            let st = app.state.lock().await;
+            (st.check_every_hours, st.last_update_check)
+        };
+        if !app.net.policy().launch_check {
+            logi!("automatic update check is switched off");
+            return scan_packages(&app).await;
+        }
+        if !state::check_due(every, last, state::now_secs()) {
+            logi!("automatic update check not due yet (every {every} h)");
+            return scan_packages(&app).await;
+        }
     }
     // Before the scan: a fingerprint match changes which addon a folder is.
     refresh_fingerprints(&app).await;
@@ -1242,6 +1272,11 @@ async fn check_updates(app: State<'_, Shared>, at_launch: Option<bool>) -> Resul
     check_all(app.inner().clone(), &mut pkgs, &cat).await;
     let n = pkgs.iter().filter(|p| p.status == "update").count();
     logi!("check: {} packages, {} updates", pkgs.len(), n);
+    // Offline nothing was asked, so the next automatic check is still due.
+    if !app.net.policy().offline {
+        let now = state::now_secs();
+        change_settings(&app, move |st| st.last_update_check = now).await?;
+    }
     Ok(pkgs)
 }
 

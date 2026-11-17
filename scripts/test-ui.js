@@ -713,19 +713,63 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   run(`settings.network = { ...settings.network, offline: false }`);
   invokeReply = (command) => Promise.resolve(command === 'check_updates' ? [] : []);
   assert.equal(await run('launchCheck()'), true);
-  assert.equal(JSON.stringify(invokeCalls.filter((c) => c.command === 'check_updates').at(-1).args), '{"atLaunch":true}');
+  assert.equal(JSON.stringify(invokeCalls.filter((c) => c.command === 'check_updates').at(-1).args), '{"automatic":true}');
   await run('checkUpdates()');
-  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"atLaunch":false}', 'Asked for by hand, the check is not the launch check');
-  // The Check button's click event never reaches the core as `atLaunch`.
+  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"automatic":false}', 'Asked for by hand, the check is not the launch check');
+  // The Check button's click event never reaches the core as `automatic`.
   await element('btn-check').onclick({ type: 'click', target: element('btn-check') });
   assert.equal(invokeCalls.at(-1).command, 'check_updates');
-  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"atLaunch":false}', 'A click is a check by hand');
+  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"automatic":false}', 'A click is a check by hand');
   await run(`checkUpdates({ type: 'click' })`);
-  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"atLaunch":false}', 'Anything but true is not the launch check');
+  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"automatic":false}', 'Anything but true is not the launch check');
   run(`settings.network = { ...settings.network, offline: true }`);
   await run('checkUpdates()');
   assert.equal(element('toast').textContent, 'Offline mode is on, so nothing was checked.');
   run(`settings.network = { ...settings.network, offline: false }`);
+
+  // How often: within the interval a launch asks nothing, says when the next
+  // check is, and leaves a timer for it; once due it checks.
+  const hour = 3600;
+  const nowSecs = () => Math.floor(Date.now() / 1000);
+  run(`settings.check_every_hours = 6; settings.last_update_check = ${nowSecs() - hour};`);
+  checks = checksBefore();
+  assert.equal(await run('launchCheck()'), false);
+  assert.equal(checksBefore(), checks, 'Not due: no check');
+  assert.match(element('last-checked').textContent, /^Checked .+; next check after .+/);
+  assert.notEqual(run('autoCheckTimer'), null, 'the next check is scheduled');
+  run(`settings.last_update_check = ${nowSecs() - 7 * hour};`);
+  assert.equal(await run('launchCheck()'), true, 'Due: it checks');
+  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"automatic":true}');
+  assert.ok(run('settings.last_update_check') >= nowSecs() - 5, 'the check is remembered for the next one');
+  // A check while the app stays open: quiet when it finds nothing, heard when it finds an update.
+  run(`settings.last_update_check = ${nowSecs() - 7 * hour};`);
+  element('toast').textContent = 'unchanged';
+  invokeReply = (command) => Promise.resolve(command === 'check_updates' ? [] : []);
+  assert.equal(await run('autoCheck()'), true);
+  assert.equal(element('toast').textContent, 'unchanged', 'nothing found, nothing said');
+  run(`settings.last_update_check = ${nowSecs() - 7 * hour};`);
+  invokeReply = (command) => Promise.resolve(command === 'check_updates'
+    ? [{ key: 'u', name: 'U', folders: ['U'], source: true, status: 'update', supports_forever: true, missing_deps: [] }] : []);
+  await run('autoCheck()');
+  assert.equal(element('toast').textContent, '1 update available');
+  // Every launch (no interval) never leaves a timer; offline or switched off neither.
+  run(`settings.check_every_hours = 0; scheduleAutoCheck();`);
+  assert.equal(run('autoCheckTimer'), null);
+  run(`settings.check_every_hours = 24; settings.network = { ...settings.network, offline: true }; scheduleAutoCheck();`);
+  assert.equal(run('autoCheckTimer'), null);
+  run(`settings.network = { ...settings.network, offline: false };`);
+  // The setting is saved through the core; a refusal puts the old choice back.
+  element('pref-check-every').value = '168';
+  invokeReply = () => Promise.resolve();
+  await element('pref-check-every').onchange();
+  assert.equal(JSON.stringify(invokeCalls.at(-1)), '{"command":"set_prefs","args":{"checkEveryHours":168}}');
+  assert.equal(run('settings.check_every_hours'), 168);
+  element('pref-check-every').value = '5';
+  invokeReply = () => Promise.reject('5 hours is not one of the check intervals Settings offers');
+  await element('pref-check-every').onchange();
+  assert.equal(element('pref-check-every').value, '168');
+  assert.equal(run('settings.check_every_hours'), 168);
+  run(`settings.check_every_hours = 0; scheduleAutoCheck();`);
 
   // The activity list: escaped, newest first as the core sends it, refusals marked.
   run(`renderActivity({ entries: [
@@ -750,6 +794,6 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   assert.match(mismatch, /^Refused: the downloaded file does not match the SHA-1/);
   assert.doesNotMatch(mismatch, /HASH_MISMATCH/);
 
-  run('clearTimeout(toastTimer); clearTimeout(curse.timer)');
+  run('clearTimeout(toastTimer); clearTimeout(curse.timer); clearTimeout(autoCheckTimer)');
   console.log('UI checks passed: counts, eligible updates, failure priority and retry, filters, search, escaping, empty states, modal focus and cancellation, sort direction and remote pagination, saved preferences, backups and folder actions, CurseForge-only rows, reversible removal, the CurseForge API key, self-update being off without a channel, installing from a zip by dialog or drop, and the network settings, launch check and activity list.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
