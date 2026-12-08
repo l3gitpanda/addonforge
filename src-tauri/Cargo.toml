@@ -1,6 +1,6 @@
 [package]
 name = "addonforge"
-version = "0.4.0"
+version = "0.4.2"
 description = "Lightweight, telemetry-free addon manager for WoW: Forever"
 authors = ["l3gitpanda"]
 license = "MIT"
@@ -23,6 +23,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util"] }
 futures-util = "0.3"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Share codes are raw deflate; same zlib-rs backend zip already uses.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 dirs = "5"
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png", "tga", "jpeg", "gif"] }

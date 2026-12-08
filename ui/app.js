@@ -15,8 +15,27 @@ let activeFilter = "all";
 let installedSort = { by: "status", descending: false };
 let bundles = [];
 const icons = new Map(); // "p:<package key>" / "c:<catalogue id>" -> data URL, or null when there is none
-const needsAttention = (p) => p.status === "error" || p.status === "no-key" || p.status === "no-source" || p.status === "curse-update" || p.missing_deps.length > 0 || !p.supports_forever;
+const needsAttention = (p) => p.status === "error" || p.status === "no-key" || p.status === "no-source" || p.status === "curse-update" || p.missing_deps.length > 0 || !p.supports_forever || !!p.wrong_edition;
 const failedUpdate = (p) => p.status === "error" && p.updateFailed;
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+// What an update check found, in words. Link-only and no-source addons are not
+// failures: they were never something AddonForge could update.
+function checkSummary(list) {
+  const live = list.filter((p) => !p.ignored);
+  const updates = live.filter((p) => p.status === "update" && !p.pinned).length;
+  const curse = live.filter((p) => p.status === "curse-update").length;
+  const failed = live.filter((p) => p.status === "error").length;
+  const parts = [];
+  if (updates) parts.push(`${plural(updates, "update")} available`);
+  if (curse) parts.push(`${plural(curse, "update")} on CurseForge`);
+  if (!parts.length) parts.push("Everything AddonForge can update is up to date");
+  let text = parts.join(", ") + ".";
+  if (failed) text += ` ${plural(failed, "addon")} couldn't be checked, see Needs attention.`;
+  return text;
+}
+// Patch-day check: the addon's newest Forever "## Interface:" is older than the game client's.
+const behindPatch = (p) => !p.ignored && !!(settings?.client_interface && p.forever_interface && p.forever_interface < settings.client_interface);
+const patchLabel = (n) => `${Math.floor(n / 10000)}.${Math.floor(n / 100) % 100}.${n % 100}`;
 const byAddonName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
 
 // ---------------------------------------------------------------- helpers
@@ -212,6 +231,7 @@ function visiblePackages() {
       if (p.ignored && !showIgnored) return false;
       if (activeFilter === "updates" && p.status !== "update" && p.status !== "curse-update" && !failedUpdate(p)) return false;
       if (activeFilter === "attention" && !needsAttention(p)) return false;
+      if (activeFilter === "patch" && !behindPatch(p)) return false;
       return !q || `${p.name} ${p.folders.join(" ")} ${p.author || ""} ${p.source_label}`.toLowerCase().includes(q);
     })
     .sort((a, b) => {
@@ -241,6 +261,7 @@ function renderInstalled() {
   const curseUpdates = packages.filter((p) => p.status === "curse-update" && !p.ignored).length;
   $("stat-curse").textContent = curseUpdates;
   $("stat-curse-wrap").classList.toggle("hidden", !curseUpdates);
+  renderPatchNote();
   const eligible = packages.filter((p) => p.status === "update" && !p.pinned && !p.ignored).length;
   $("btn-update-all").textContent = eligible ? `Update all (${eligible})` : "Update all";
   if (!packages.length) {
@@ -270,6 +291,8 @@ function renderInstalled() {
           const btnLabel = retry ? "Retry" : p.status === "update" ? "Update" : p.managed ? "Reinstall" : "Install";
           const noteCls = p.status === "error" ? "note err" : p.status === "curse-update" ? "note warn" : "note";
           const notice = p.notice ? `<div class="note warn">${esc(p.notice)}</div>` : "";
+          const edition = p.wrong_edition ? `<div class="note warn">These files are for ${esc(p.wrong_edition)}, so the game won't load them. Remove it and install the version for your game.</div>` : "";
+          const patch = behindPatch(p) ?`<div class="note warn">Not updated for ${patchLabel(settings.client_interface)} yet (made for ${patchLabel(p.forever_interface)})</div>` : "";
           const deps = p.missing_deps.length
             ? `<div class="note warn">Needs: ${p.missing_deps
                 .map((d) => (d.catalog_id ? `<b>${esc(d.name || d.folder)}</b> <button class="mini" data-act="dep" data-id="${esc(d.catalog_id)}">install</button>` : `<b>${esc(d.folder)}</b> <i>(not in catalogue)</i>`))
@@ -292,6 +315,8 @@ function renderInstalled() {
         </div>
         ${p.note ? `<div class="${noteCls}">${esc(p.note)}</div>` : ""}
         ${notice}
+        ${edition}
+        ${patch}
         ${deps}
       </div>`;
         })
@@ -309,6 +334,32 @@ function renderInstalled() {
     (ignored ? ` · ${ignored} ignored` : "");
   setBusy(busy);
 }
+
+// The patch-day line: shown only when the game is on a newer Forever patch than
+// some installed addons say they support (typically the day a patch lands).
+function renderPatchNote() {
+  const box = $("patch-note");
+  const tracked = packages.filter((p) => !p.ignored && p.forever_interface);
+  const behind = tracked.filter(behindPatch);
+  $("view-patch").hidden = !behind.length;
+  if (!behind.length) {
+    box.classList.add("hidden");
+    box.textContent = "";
+    return;
+  }
+  const one = behind.length === 1;
+  box.innerHTML =
+    `Patch ${patchLabel(settings.client_interface)}: ${behind.length} of your ${tracked.length} Forever addons ${one ? "hasn't" : "haven't"} been updated for it yet. ` +
+    (activeFilter === "patch" ? "" : `<button class="link" data-patch-view>Show ${one ? "it" : "them"}</button>`) +
+    `<br>Until ${one ? "it is" : "they are"}, WoW only loads ${one ? "it" : "them"} if "Load out of date AddOns" is ticked on the AddOns screen at character select.`;
+  box.classList.remove("hidden");
+}
+$("patch-note").addEventListener("click", (e) => {
+  if (!e.target.closest("[data-patch-view]")) return;
+  activeFilter = "patch";
+  $("installed-view").value = "patch";
+  renderInstalled();
+});
 
 $("installed-filter").addEventListener("input", renderInstalled);
 $("show-ignored").addEventListener("change", renderInstalled);
@@ -388,7 +439,7 @@ $("installed-list").addEventListener("click", async (e) => {
     try {
       await invoke("remove_package", { key, recycle: true });
       toast(p.managed ? `Removed ${p.name}` : `Moved ${p.name} to the ${bin}`);
-      await rescan();
+      await rescan(true);
     } catch (err) {
       toast(String(err), true);
     } finally {
@@ -418,7 +469,7 @@ async function updateOne(p, allowNonForever = false, { bulk = false } = {}) {
     const fresh = await invoke("update_package", { key: p.key, allowNonForever });
     const i = packages.findIndex((x) => x.key === p.key);
     if (i >= 0) packages[i] = fresh;
-    if (!bulk) toast(svfixReminder(`${fresh.name} is now ${fresh.installed_version || "installed"}`));
+    if (!bulk) toast(svfixReminder(`${fresh.name} is now ${fresh.installed_version || "installed"}${leftOut(fresh.skipped)}`));
     return "updated";
   } catch (err) {
     if (String(err) === "NOT_FOREVER") {
@@ -441,26 +492,14 @@ async function updateOne(p, allowNonForever = false, { bulk = false } = {}) {
   }
 }
 
-/// keepStatus: re-scan but keep remote versions and failed updates we already know.
-async function rescan(keepStatus = false) {
+/// keepStatus: re-scan but keep what the last check found for addons that did
+/// not change on disk. resolved: packages an install just returned already
+/// checked, which replace their scanned copy.
+async function rescan(keepStatus = false, resolved = []) {
   setBusy(true);
   try {
     const fresh = await invoke("scan");
-    if (keepStatus) {
-      for (const f of fresh) {
-        const old = packages.find((x) => x.key === f.key);
-        if (old && (old.remote_version || old.updateFailed)) {
-          f.remote_version = old.remote_version;
-          f.remote_forever = old.remote_forever;
-          f.remote_prerelease = old.remote_prerelease;
-          f.update_available = old.update_available;
-          f.status = old.status;
-          f.note = old.note;
-          f.updateFailed = old.updateFailed;
-        }
-      }
-    }
-    packages = fresh;
+    packages = keepStatus ? mergeStatus(fresh, packages, resolved) : fresh;
     renderInstalled();
     loadIcons("p", packages.map((p) => p.key));
     if (!packages.length) $("guide").open = true; // nothing installed yet: probably new to this
@@ -538,6 +577,28 @@ async function runScheduledCheck() {
   await autoCheck();
 }
 
+function mergeStatus(fresh, old, resolved = []) {
+  return fresh.map((f) => {
+    const r = resolved.find((x) => x && x.key === f.key);
+    if (r) return r;
+    const o = old.find((x) => x.key === f.key);
+    // A changed version means it was installed or replaced since the check:
+    // say "Not checked" rather than repeat an answer about the old files.
+    if (!o || !(o.remote_version || o.updateFailed) || o.installed_version !== f.installed_version) return f;
+    return {
+      ...f,
+      remote_version: o.remote_version,
+      remote_forever: o.remote_forever,
+      remote_prerelease: o.remote_prerelease,
+      update_available: o.update_available,
+      status: o.status,
+      note: o.note,
+      updateFailed: o.updateFailed,
+    };
+  });
+}
+
+
 async function checkUpdates(automatic = false, { quiet = false } = {}) {
   setBusy(true);
   $("btn-check").innerHTML = '<span class="spinner"></span> Checking…';
@@ -551,16 +612,16 @@ async function checkUpdates(automatic = false, { quiet = false } = {}) {
     $("last-checked").textContent = `Checked at ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
     renderInstalled();
     const n = packages.filter((p) => p.status === "update" && !p.ignored && !p.pinned).length;
-    const unchecked = packages.filter((p) => !p.ignored && p.status !== "ok" && p.status !== "update").length;
     if (settings && !settings.network?.offline) {
       // The core recorded the check; keep this copy in step for the next one.
       settings.last_update_check = Math.floor(Date.now() / 1000);
       scheduleAutoCheck();
     }
+    const found = n || packages.some((p) => !p.ignored && (p.status === "curse-update" || p.status === "error"));
     if (settings?.network?.offline) toast("Offline mode is on, so nothing was checked.");
-    else if (quiet && !n) {
+    else if (quiet && !found) {
       // A background check that found nothing says nothing.
-    } else toast(n ? `${n} update${n === 1 ? "" : "s"} available` : unchecked ? `Check complete. ${unchecked} addon${unchecked === 1 ? " could" : "s could"} not be verified.` : "All checked addons are up to date");
+    } else toast(checkSummary(packages));
   } catch (err) {
     toast(String(err), true);
     // The timer that started an automatic check has fired; without a new one,
@@ -657,6 +718,35 @@ function browseSort() {
   return { by, descending: order ? order === "desc" : by === "downloads" || by === "updated" };
 }
 
+// CurseForge's all-time counts for catalogue entries (memory only, loaded once a
+// session). A row shows the bigger of that and its GitHub/WoWInterface count.
+let curseCounts = {};
+// Link-only catalogue entries: where their CurseForge link goes (the exact
+// Forever file, or the file list), from catalog_curse_links.
+let curseLinks = {};
+function downloadsOf(x) {
+  if (x.isCurseRow) return x.downloads ?? null;
+  const c = curseCounts[x.id], g = x.downloads;
+  if (c == null) return g ?? null;
+  return g == null ? c : Math.max(c, g);
+}
+function downloadSource(e) {
+  const c = curseCounts[e.id];
+  if (c != null && (e.downloads == null || c >= e.downloads)) return "CurseForge (all game versions)";
+  return e.stat_source === "wowi" ? "WoWInterface" : "GitHub";
+}
+async function loadCurseCounts() {
+  try {
+    if (settings?.has_curse) curseCounts = (await invoke("catalog_curse_downloads")) || {};
+    curseLinks = (await invoke("catalog_curse_links")) || {};
+    renderBrowseList();
+  } catch (_) {}
+}
+// "Most downloaded" ranks catalogue and CurseForge rows as one list.
+function mergedRanking() {
+  return !!settings?.has_curse && browseSort().by === "downloads";
+}
+
 function sortedCatalog(rows) {
   const { by, descending } = browseSort();
   const direction = descending ? -1 : 1;
@@ -665,12 +755,12 @@ function sortedCatalog(rows) {
     if (by === "name") return direction * byAddonName(a, b);
     let compared;
     if (by === "downloads" || by === "updated") {
-      const field = by === "downloads" ? "downloads" : "updated_at";
-      const missingA = a[field] == null || a[field] === "";
-      const missingB = b[field] == null || b[field] === "";
+      const value = (x) => by === "downloads" ? downloadsOf(x) : x.updated_at;
+      const missingA = value(a) == null || value(a) === "";
+      const missingB = value(b) == null || value(b) === "";
       // Unknown counts/dates stay last in either direction; zero is a known count.
       if (missingA !== missingB) return missingA ? 1 : -1;
-      compared = by === "downloads" ? (a.downloads || 0) - (b.downloads || 0)
+      compared = by === "downloads" ? (downloadsOf(a) || 0) - (downloadsOf(b) || 0)
         : String(a.updated_at || "").localeCompare(String(b.updated_at || ""));
     } else {
       const value = (e) => by === "source" ? source(e) : String(e.category || "");
@@ -744,14 +834,7 @@ function githubRepoFrom(text) {
   return m ? `${m[1]}/${m[2]}` : null;
 }
 
-function renderCatalog() {
-  renderSortHeadings();
-  const q = $("browse-filter").value.trim().toLowerCase();
-  const type = typeFor($("browse-cat").value);
-  const rows = sortedCatalog(catalog.filter((e) => catalogMatchesType(e, type) && (!q || `${e.name} ${e.desc} ${e.category} ${e.github || ""}`.toLowerCase().includes(q))));
-  $("browse-list").innerHTML = rows.length
-    ? rows
-        .map((e) => {
+function catalogRowHtml(e) {
           const srcs = installSources(e);
           const fv = e.forever === true ? `<span class="badge forever">Forever</span>` : e.forever === false ? `<span class="badge not-forever">No Forever build</span>` : "";
           const srcCell = srcs.length > 1
@@ -762,21 +845,46 @@ function renderCatalog() {
           return `<div class="item" data-id="${esc(e.id)}">
             <div class="c-name clickable" data-detail="${esc(e.id)}" title="Details">${iconTile("c", e.id, e.name)}<div class="nm-wrap"><span class="nm">${esc(e.name)}</span><span class="flags">${fv}${e.installed ? ' <span class="badge ok">installed</span>' : ""}</span><div class="sub-line" title="${esc(e.desc || "")}">${esc(e.desc || "")}</div></div></div>
             <div class="c-cat muted">${esc(e.category || "")}</div>
-            <div class="c-dl" title="${e.downloads != null ? esc(e.downloads.toLocaleString() + " downloads, all time, counted on " + (e.stat_source === "wowi" ? "WoWInterface" : "GitHub")) : "No download count for this source"}">${e.downloads != null ? `<b>${fmtCount(e.downloads)}</b>` : `<span class="muted">\u2014</span>`}${e.updated_at ? `<div class="sub-line">${ago(e.updated_at)}</div>` : ""}</div>
+            <div class="c-dl" title="${downloadsOf(e) != null ? esc(downloadsOf(e).toLocaleString() + " downloads, all time, counted on " + downloadSource(e)) : "No download count for this source"}">${downloadsOf(e) != null ? `<b>${fmtCount(downloadsOf(e))}</b>` : `<span class="muted">\u2014</span>`}${e.updated_at ? `<div class="sub-line">${ago(e.updated_at)}</div>` : ""}</div>
             <div class="c-src">${srcCell}</div>
             <div class="c-act">
               ${srcs.length ? `<button class="btn small" data-act="install">${e.installed ? "Reinstall" : "Install"}</button>` : linkOnlyBadge(linkOnlyWhy(e))}
             </div>
           </div>`;
-        })
-        .join("")
-    : `<div class="empty${q ? " slim" : ""}">${q ? "Nothing in the catalogue matches." : "Nothing here."}</div>`;
+}
+
+function renderBrowseList() {
+  renderSortHeadings();
+  const q = $("browse-filter").value.trim().toLowerCase();
+  const type = typeFor($("browse-cat").value);
+  const rows = sortedCatalog(catalog.filter((e) => catalogMatchesType(e, type) && (!q || `${e.name} ${e.desc} ${e.category} ${e.github || ""}`.toLowerCase().includes(q))));
+  let html;
+  if (mergedRanking() && curse.rows.length) {
+    // CurseForge pages arrive in download order. A catalogue row that would
+    // rank past the last CurseForge row loaded waits for the next page, so the
+    // order is right at every point.
+    const remote = sortedCatalog([...curse.rows]);
+    const { descending } = browseSort();
+    const edge = curse.loaded < curse.total ? downloadsOf(remote[remote.length - 1]) : null;
+    const shown = edge == null ? rows : rows.filter((e) => {
+      const n = downloadsOf(e);
+      return n != null && (descending ? n >= edge : n <= edge);
+    });
+    html = sortedCatalog([...shown, ...remote]).map((x) => (x.isCurseRow ? curseRowHtml(x) : catalogRowHtml(x))).join("");
+  } else {
+    html = rows.map(catalogRowHtml).join("");
+  }
+  $("browse-list").innerHTML = html || `<div class="empty${q ? " slim" : ""}">${q ? "Nothing in the catalogue matches." : "Nothing here."}</div>`;
   $("browse-summary").textContent = q || type ? `${rows.length} of ${catalog.length}` : `${catalog.length} in the catalogue${curse.total ? ` \u00b7 ${curse.total.toLocaleString()} more on CurseForge` : ""}`;
   const repo = q ? githubRepoFrom($("browse-filter").value) : null;
   $("gh-offer").classList.toggle("hidden", !repo);
   if (repo) $("gh-offer-repo").textContent = repo;
-  scheduleCurseSearch($("browse-filter").value.trim());
   setBusy(busy);
+}
+
+function renderCatalog() {
+  renderBrowseList();
+  scheduleCurseSearch($("browse-filter").value.trim());
 }
 
 async function loadCatalog(refresh) {
@@ -784,6 +892,7 @@ async function loadCatalog(refresh) {
   try {
     catalog = await invoke("catalog_list", { refresh });
     renderCatalog();
+    loadCurseCounts();
     loadIcons("c", catalog.map((e) => e.id));
     loadBundles();
   } catch (err) {
@@ -806,6 +915,9 @@ function sourceLabel(e) {
   return e.github ? `GitHub \u00b7 ${e.github}` : e.wago ? "Wago" : e.wowi ? "WoWInterface" : e.tukui ? "TukUI" : "CurseForge";
 }
 function entryUrl(e) {
+  // Never a link-only addon's CurseForge project page: its main Download
+  // button is often the Retail build.
+  if (curseLinks[e.id]) return curseLinks[e.id].url;
   return e.url || (e.github ? "https://github.com/" + e.github : e.wago ? "https://addons.wago.io/addons/" + e.wago : e.wowi ? "https://www.wowinterface.com/downloads/info" + e.wowi : e.curse ? "https://www.curseforge.com/projects/" + e.curse : "");
 }
 async function openDetail(id, installedPackage = null) {
@@ -826,14 +938,19 @@ async function openDetail(id, installedPackage = null) {
   const bits = [e.category, installedPackage?.source_label || (entry ? sourceLabel(e) : "No update source")];
   if (installedPackage?.installed_version) bits.push(`Installed ${installedPackage.installed_version}`);
   if (installedPackage?.remote_version) bits.push(`Available ${installedPackage.remote_version}${installedPackage.remote_prerelease ? " (beta)" : ""}`);
-  if (e.downloads != null) bits.push(`${fmtCount(e.downloads)} downloads`);
+  if (downloadsOf(e) != null) bits.push(`${fmtCount(downloadsOf(e))} downloads`);
   if (e.updated_at) bits.push(ago(e.updated_at));
   $("detail-meta").innerHTML = bits.filter(Boolean).map(esc).join(" \u00b7 ") +
     (e.forever === true ? ' \u00b7 <span class="badge forever">Forever</span>' : e.forever === false ? ' \u00b7 <span class="badge not-forever">No Forever build</span>' : "") +
     (e.installed ? ' \u00b7 <span class="badge ok">installed</span>' : "");
   $("detail-desc").textContent = e.desc || "";
   const localInfo = installedPackage ? `<div class="muted">Folders: ${installedPackage.folders.map(esc).join(", ")}</div>` : "";
-  $("detail-body").innerHTML = localInfo + (e.github ? '<div class="muted"><span class="spinner"></span> Reading its README\u2026</div>' : "");
+  // GitHub addons show their README and release notes; CurseForge ones their
+  // summary and the newest Forever file's changelog (read live, never stored).
+  const curseId = e.github ? null : (e.curse || installedPackage?.curse_id || null);
+  const fetchCurse = !!(curseId && settings?.has_curse);
+  const loading = e.github ? "Reading its README" : fetchCurse ? "Reading its changelog" : "";
+  $("detail-body").innerHTML = localInfo + (loading ? `<div class="muted"><span class="spinner"></span> ${loading}\u2026</div>` : "");
   const canInstall = e.github || e.wowi || e.tukui || (e.curse && !e.curse_locked && settings?.has_curse);
   $("detail-install").textContent = e.installed ? "Reinstall" : "Install";
   $("detail-install").classList.toggle("hidden", !canInstall);
@@ -841,17 +958,17 @@ async function openDetail(id, installedPackage = null) {
   $("detail-open").classList.toggle("hidden", !entryUrl(e));
   $("detail").classList.remove("hidden");
   $("detail-close").focus();
-  if (!e.github) return;
+  if (!e.github && !fetchCurse) return;
   let d = null;
   try {
-    d = await invoke("addon_details", { id });
+    d = await invoke("addon_details", { id: id || "", curse: curseId });
   } catch (_) {}
   if (seq !== detailSeq || !detailId) return;
   const parts = [localInfo];
   if (d?.image) parts.push(`<img class="shot" src="${d.image}" alt="Screenshot from the addon's README">`);
   if (d?.changelog) parts.push(`<div class="notes first"><div class="notes-title">What's new${d.changelog_version ? " in " + esc(d.changelog_version) : ""}</div><pre>${esc(d.changelog)}</pre></div>`);
   if (d?.summary) parts.push(`<div class="readme">${esc(d.summary)}</div>`);
-  if (!d?.image && !d?.summary && !d?.changelog) parts.push('<div class="muted">No README to show. Its page has the details.</div>');
+  if (!d?.image && !d?.summary && !d?.changelog) parts.push(`<div class="muted">${e.github ? "No README to show" : "No changelog to show"}. Its page has the details.</div>`);
   $("detail-body").innerHTML = parts.join("");
 }
 function closeDetail() {
@@ -918,25 +1035,27 @@ function curseParams() {
   return { query: q, sort, category: type ? type.curse : null, key: `${q}|${$("browse-sort").value || "name"}|${type ? type.id : ""}` };
 }
 
+function curseRowHtml(r) {
+  const act = r.installed ? '<span class="badge ok">installed</span>'
+    : r.installable ? `<button class="btn small" data-act="curse-install">Install</button>`
+    : linkOnlyBadge(LINK_ONLY[r.link_reason] || LINK_ONLY.author);
+  return `<div class="item" data-id="${r.id}">
+        <div class="c-name">${iconTile("cf", String(r.id), r.name)}<div class="nm-wrap"><a class="nm" href="#" data-url="${esc(r.url)}">${esc(r.name)}</a><div class="sub-line" title="${esc(r.summary)}">${esc(r.summary)}</div></div></div>
+        <div class="c-cat muted">${esc(r.category || "")}</div>
+        <div class="c-dl" title="${esc((r.downloads || 0).toLocaleString() + " downloads, all time, counted on CurseForge (all game versions)")}"><b>${fmtCount(r.downloads)}</b></div>
+        <div class="c-src"><a href="#" data-url="${esc(r.url)}">CurseForge</a></div>
+        <div class="c-act">${act}</div>
+      </div>`;
+}
+
 function renderCurseRows() {
   const box = $("curse-results");
   if (!settings?.has_curse) return box.classList.add("hidden");
   // Updated dates are not present on these rows; keep the API's date order.
   const rows = browseSort().by === "updated" ? curse.rows : sortedCatalog([...curse.rows]);
-  $("curse-list").innerHTML = rows
-    .map((r) => {
-      const act = r.installed ? '<span class="badge ok">installed</span>'
-        : r.installable ? `<button class="btn small" data-act="curse-install">Install</button>`
-        : linkOnlyBadge(LINK_ONLY[r.link_reason] || LINK_ONLY.author);
-      return `<div class="item" data-id="${r.id}">
-        <div class="c-name">${iconTile("cf", String(r.id), r.name)}<div class="nm-wrap"><a class="nm" href="#" data-url="${esc(r.url)}">${esc(r.name)}</a><div class="sub-line" title="${esc(r.summary)}">${esc(r.summary)}</div></div></div>
-        <div class="c-cat muted">${esc(r.category || "")}</div>
-        <div class="c-dl"><b>${fmtCount(r.downloads)}</b></div>
-        <div class="c-src"><a href="#" data-url="${esc(r.url)}">CurseForge</a></div>
-        <div class="c-act">${act}</div>
-      </div>`;
-    })
-    .join("");
+  const merged = mergedRanking();
+  $("curse-list").innerHTML = merged ? "" : rows.map(curseRowHtml).join("");
+  if (merged) renderBrowseList();
   const more = curse.loaded < curse.total;
   $("btn-curse-more").classList.toggle("hidden", !more || curse.loading);
   $("curse-status").textContent = curse.loading
@@ -975,7 +1094,8 @@ async function loadCurse(more = false) {
     curse.loaded += r.rows.length;
     curse.total = r.total || 0;
     const have = new Set(curse.rows.map((x) => x.id));
-    curse.rows.push(...r.rows.filter((x) => !x.catalog_id && !have.has(x.id)));
+    for (const x of r.rows) if (x.catalog_id && x.downloads != null) curseCounts[x.catalog_id] = x.downloads;
+    curse.rows.push(...r.rows.filter((x) => !x.catalog_id && !have.has(x.id)).map((x) => ({ ...x, isCurseRow: true })));
     if (!r.rows.length) curse.total = curse.loaded; // CurseForge ran out early
   } catch (err) {
     if (seq !== curse.seq) return;
@@ -1011,7 +1131,7 @@ $("browse-filter").addEventListener("keydown", (e) => {
   clearTimeout(curse.timer);
   loadCurse(false);
 });
-$("curse-list").addEventListener("click", async (e) => {
+async function onCurseInstallClick(e) {
   const btn = e.target.closest("button[data-act=curse-install]");
   if (!btn || busy) return;
   const id = Number(btn.closest(".item").dataset.id);
@@ -1021,18 +1141,19 @@ $("curse-list").addEventListener("click", async (e) => {
   btn.innerHTML = '<span class="spinner"></span> Installing';
   try {
     const p = await invoke("install_curse", { id, allowNonForever: false });
-    toast(svfixReminder(`Installed ${p.name} ${p.installed_version || ""}`));
+    toast(svfixReminder(`Installed ${p.name} ${p.installed_version || ""}${leftOut(p.skipped)}`));
     row.installed = true;
     renderCurseRows();
-    await rescan(true);
+    await rescan(true, [p]);
     renderCatalog();
   } catch (err) {
     if (String(err) === "NOT_FOREVER") {
       setBusy(false);
       const ok = await confirmModal(`<p><b>${esc(row.name)}</b>'s latest release does not list a Forever build.</p><p class="muted">Install it anyway?</p>`, "Install anyway");
-      if (ok) { try { await invoke("install_curse", { id, allowNonForever: true }); row.installed = true; } catch (e2) { toast(explainError(e2), true); } }
+      let p = null;
+      if (ok) { try { p = await invoke("install_curse", { id, allowNonForever: true }); row.installed = true; } catch (e2) { toast(explainError(e2), true); } }
       renderCurseRows();
-      await rescan(true);
+      await rescan(true, [p]);
       return;
     }
     toast(explainError(err), true);
@@ -1040,7 +1161,9 @@ $("curse-list").addEventListener("click", async (e) => {
   } finally {
     setBusy(false);
   }
-});
+}
+$("curse-list").addEventListener("click", onCurseInstallClick);
+$("browse-list").addEventListener("click", onCurseInstallClick);
 
 // ---------------------------------------------------------------- starter packs
 async function loadBundles() {
@@ -1092,10 +1215,11 @@ $("bundle-list").addEventListener("click", async (e) => {
   setBusy(true);
   let done = 0;
   const skipped = [];
+  const got = [];
   for (const a of todo) {
     btn.innerHTML = `<span class="spinner"></span> ${done + skipped.length + 1} / ${todo.length}: ${esc(a.name)}`;
     try {
-      await invoke("install_catalog", { id: a.id, allowNonForever: false });
+      got.push(await invoke("install_catalog", { id: a.id, allowNonForever: false }));
       a.installed = true;
       const row = catalog.find((c) => c.id === a.id);
       if (row) row.installed = true;
@@ -1108,7 +1232,7 @@ $("bundle-list").addEventListener("click", async (e) => {
   toast(skipped.length ? `Installed ${done} of ${todo.length}. Skipped ${skipped.join("; ")}` : `Installed ${done} addon${done === 1 ? "" : "s"} from ${b.name}`, skipped.length > 0);
   renderBundles();
   renderCatalog();
-  await rescan(true);
+  await rescan(true, got);
 });
 $("btn-catalog-refresh").onclick = () => loadCatalog(true);
 $("browse-list").addEventListener("click", async (e) => {
@@ -1126,12 +1250,12 @@ async function installCatalog(entry, allowNonForever, source = null) {
   btnState(entry.id, true);
   try {
     const p = await invoke("install_catalog", { id: entry.id, allowNonForever, source });
-    toast(svfixReminder(`Installed ${p.name} ${p.installed_version || ""}`));
+    toast(svfixReminder(`Installed ${p.name} ${p.installed_version || ""}${leftOut(p.skipped)}`));
     entry.installed = true;
     for (const b of bundles) for (const a of b.addons) if (a.id === entry.id) a.installed = true;
     renderBundles();
     renderCatalog();
-    await rescan(true);
+    await rescan(true, [p]);
   } catch (err) {
     if (String(err) === "NOT_FOREVER") {
       setBusy(false);
@@ -1159,9 +1283,9 @@ async function installGithub(allowNonForever = false) {
   btn.innerHTML = '<span class="spinner"></span> Installing';
   try {
     const p = await invoke("install_github", { repo, allowNonForever });
-    toast(svfixReminder(`Installed ${p.name} ${p.installed_version || ""}`));
+    toast(svfixReminder(`Installed ${p.name} ${p.installed_version || ""}${leftOut(p.skipped)}`));
     $("browse-filter").value = "";
-    await rescan(true);
+    await rescan(true, [p]);
     loadCatalog(false);
   } catch (err) {
     if (String(err) === "NOT_FOREVER") {
@@ -1310,6 +1434,7 @@ async function loadSettings() {
   $("pref-prerelease").checked = !!settings.allow_prerelease;
   $("pref-check-every").value = String(settings.check_every_hours || 0);
   $("pref-autoupdate").checked = !!settings.auto_update;
+  $("pref-autobackup").checked = !!settings.backup_before_update;
   $("catalog-info").textContent = settings.catalog_count
     ? `${settings.catalog_count} addons · ${CATALOG_SOURCE[settings.catalog_source] || "built-in copy (GitHub copy unreachable)"}${settings.catalog_updated ? " · " + settings.catalog_updated : ""}`
     : "not loaded yet";
@@ -1581,6 +1706,7 @@ async function savePreference(id, field, argument) {
 }
 $("pref-autoupdate").onchange = () => savePreference("pref-autoupdate", "auto_update", "autoUpdate");
 $("pref-prerelease").onchange = () => savePreference("pref-prerelease", "allow_prerelease", "allowPrerelease");
+$("pref-autobackup").onchange = () => savePreference("pref-autobackup", "backup_before_update", "backupBeforeUpdate");
 
 /// How often the automatic check runs. Saved, then the next one is scheduled from it.
 $("pref-check-every").onchange = async () => {
@@ -1642,6 +1768,33 @@ $("btn-import").onclick = async () => {
   }
 };
 
+$("btn-share-copy").onclick = async () => {
+  try {
+    const share = await invoke("share_code");
+    await navigator.clipboard.writeText(share.code);
+    toast(`Share code for ${share.count} addon${share.count === 1 ? "" : "s"} copied. Pasting it into AddonForge shows the list before anything installs.`);
+  } catch (err) {
+    toast(String(err), true);
+  }
+};
+
+async function openShareCode() {
+  const code = $("share-input").value.trim();
+  if (!code) {
+    toast("Paste a share link or code first", true);
+    return;
+  }
+  try {
+    renderImportPlan(await invoke("import_code", { code }));
+  } catch (err) {
+    toast(String(err), true);
+  }
+}
+$("btn-share-open").onclick = openShareCode;
+$("share-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") openShareCode();
+});
+
 function renderImportPlan(plan) {
   const box = $("import-plan");
   const todo = plan.filter((r) => r.installable && !r.installed);
@@ -1659,10 +1812,11 @@ function renderImportPlan(plan) {
     go.onclick = async () => {
       setBusy(true);
       let done = 0;
+      const got = [];
       for (const r of todo) {
         go.innerHTML = `<span class="spinner"></span> ${done + 1} / ${todo.length}: ${esc(r.name)}`;
         try {
-          await invoke("install_source", { source: r.source, key: r.key, allowNonForever: true });
+          got.push(await invoke("install_source", { source: r.source, key: r.key, allowNonForever: true }));
           done++;
         } catch (err) {
           toast(`${r.name}: ${explainError(err)}`, true);
@@ -1671,7 +1825,7 @@ function renderImportPlan(plan) {
       setBusy(false);
       toast(`Imported ${done} of ${todo.length}`);
       box.classList.add("hidden");
-      await rescan();
+      await rescan(true, got);
       document.querySelector('.tab[data-tab="installed"]').click();
     };
 }
@@ -1740,6 +1894,16 @@ $("selfupdate-go").onclick = async () => {
     go.disabled = false;
   }
 };
+
+// Helper scripts the safety check left out of an install (Skillet ships a .py).
+// WoW never loads them; saying so stops anyone thinking a file went missing.
+function leftOut(skipped) {
+  if (!skipped || !skipped.length) return "";
+  const name = String(skipped[0]).split("/").pop();
+  return skipped.length === 1
+    ? `. Left out ${name}: it's a script WoW never loads`
+    : `. Left out ${skipped.length} scripts WoW never loads`;
+}
 
 // ---------------------------------------------------------------- boot
 (async () => {

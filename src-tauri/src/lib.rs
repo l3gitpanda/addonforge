@@ -82,6 +82,9 @@ pub struct Package {
     /// Catalogue `notice` for this addon, shown on its row.
     pub notice: Option<String>,
     pub supports_forever: bool,
+    /// Highest Forever-range `## Interface:` number in any of its folders (the
+    /// patch-day check compares it with the client's own number).
+    pub forever_interface: Option<u32>,
     /// True when AddonForge installed this itself (exact version known).
     pub managed: bool,
     /// Installed from a zip on disk: the zip's file name. Such a package has no
@@ -99,6 +102,43 @@ pub struct Package {
     /// ok | update | curse-update | unknown | curse-only | no-source | no-key | error | checking
     pub status: String,
     pub note: String,
+    /// Helper scripts the last install left out (only set on install results).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// Set when the addon's files are plainly for another edition of the game
+    /// ("Retail 12.0.7"), e.g. a Retail Leatrix in a Forever folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrong_edition: Option<String>,
+}
+
+/// Flag installed addons whose TOCs only name another edition of the game. On
+/// Forever, Classic Era numbers are NOT flagged: the game offers to load those as
+/// out of date, and many still work. Only Retail and the other Classic editions
+/// (a different game entirely) are, because they install fine and then fail.
+fn mark_wrong_edition(pkgs: &mut [Package], folders: &[AddonFolder], flavor: &str, client: Option<u32>) {
+    let by_name: HashMap<String, &AddonFolder> = folders.iter().map(|f| (f.folder.to_ascii_lowercase(), f)).collect();
+    for p in pkgs.iter_mut() {
+        let fs: Vec<&AddonFolder> = p.folders.iter().filter_map(|n| by_name.get(&n.to_ascii_lowercase()).copied()).collect();
+        let verdicts: Vec<Option<bool>> = fs.iter().map(|f| wow::fits_game(f, flavor, client)).collect();
+        if verdicts.contains(&Some(true)) || !verdicts.contains(&Some(false)) {
+            continue;
+        }
+        let nums: Vec<u32> = fs.iter().flat_map(|f| f.interfaces.iter().copied()).collect();
+        if flavor == "forever" && nums.iter().any(|n| (10000..20000).contains(n)) {
+            continue;
+        }
+        let mut labels: Vec<String> = Vec::new();
+        for n in nums {
+            let label = format!("{} {}", wow::edition_name(n), wow::interface_version(n));
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels.truncate(3);
+        if !labels.is_empty() {
+            p.wrong_edition = Some(labels.join(", "));
+        }
+    }
 }
 
 fn addons_dir(install: &str) -> PathBuf {
@@ -126,14 +166,17 @@ fn pick_source(
         if let Some(s) = Source::from_parts(&m.source, &m.source_id) {
             // The author moved the repo: follow the catalogue's current name, so
             // whoever registers the old name cannot ship updates to this install.
+            let mut retired = false;
             if let (Source::Github(saved), Some(e)) = (&s, entry) {
                 if let Some(current) = &e.github {
                     if e.github_moved_from.iter().any(|old| old.eq_ignore_ascii_case(saved)) {
                         return Some(Source::Github(current.clone()));
                     }
                 }
+                // The repo was deleted: use whatever else the entry offers.
+                retired = e.github_gone.iter().any(|gone| gone.eq_ignore_ascii_case(saved));
             }
-            if !matches!(s, Source::Wago(_)) {
+            if !retired && !matches!(s, Source::Wago(_)) {
                 return Some(s);
             }
         }
@@ -322,16 +365,14 @@ fn build_packages(st: &AppState, cat: &Catalog, folders: &[AddonFolder]) -> Vec<
                 }
             }
         }
+        stem_parent(f, on_disk)
+    }
+    // A required dependency whose name stem matches (Details_Streamer -> Details).
+    fn stem_parent<'a>(f: &AddonFolder, on_disk: &HashMap<String, &'a AddonFolder>) -> Option<&'a AddonFolder> {
         let stem = |s: &str| s.split(['_', '-']).next().unwrap_or(s).to_ascii_lowercase();
         let my_stem = stem(&f.folder);
-        for d in &f.dependencies {
-            if let Some(parent) = on_disk.get(&d.to_ascii_lowercase()) {
-                if parent.folder != f.folder && stem(&parent.folder) == my_stem {
-                    return Some(parent);
-                }
-            }
-        }
-        None
+        f.dependencies.iter().filter_map(|d| on_disk.get(&d.to_ascii_lowercase()).copied())
+            .find(|parent| parent.folder != f.folder && stem(&parent.folder) == my_stem)
     }
 
     let mut keyed: Vec<(String, Option<&CatalogEntry>, &AddonFolder)> = Vec::with_capacity(folders.len());
@@ -348,8 +389,16 @@ fn build_packages(st: &AppState, cat: &Catalog, folders: &[AddonFolder]) -> Vec<
         .iter()
         .map(|(k, e, f)| (f.folder.to_ascii_lowercase(), (k.clone(), *e)))
         .collect();
+    // A Wago id alone no longer owns a folder named after its parent: Wago is
+    // not a source, and authors tag plugins that ship inside the main zip
+    // (Details_Streamer) with their own Wago ids. Such a folder joins Details.
+    let wago_plugin = |key: &str, folder: &AddonFolder| {
+        key.starts_with("wago:")
+            && !managed_folder.contains_key(&folder.folder.to_ascii_lowercase())
+            && stem_parent(folder, &on_disk).is_some()
+    };
     for item in keyed.iter_mut() {
-        if has_package_owner(&item.0, item.2) {
+        if has_package_owner(&item.0, item.2) && !wago_plugin(&item.0, item.2) {
             continue;
         }
         let mut cur = item.2;
@@ -459,6 +508,11 @@ fn build_packages(st: &AppState, cat: &Catalog, folders: &[AddonFolder]) -> Vec<
         };
         let curse_id = entry.and_then(|e| e.curse).or_else(|| fs.iter().find_map(|f| f.curse));
         let supports_forever = fs.iter().any(|f| f.supports_forever());
+        let forever_interface = fs
+            .iter()
+            .flat_map(|f| f.interfaces.iter().copied())
+            .filter(|n| wow::FOREVER_INTERFACE_RANGE.contains(n))
+            .max();
 
         // Required dependencies that are not on disk at all.
         let mut missing: Vec<MissingDep> = Vec::new();
@@ -501,6 +555,14 @@ fn build_packages(st: &AppState, cat: &Catalog, folders: &[AddonFolder]) -> Vec<
                 note = n;
             }
         }
+        // Link-only rows must never send people to the project page's main
+        // Download button, which serves the Retail build on multi-edition projects.
+        let curse_link = (status == "curse-only")
+            .then(|| curse_id.map(|c| sources::curseforge::link_for(c, entry.and_then(|e| e.url.as_deref()), st.allow_prerelease)))
+            .flatten();
+        if curse_link.as_ref().is_some_and(|l| !l.exact) {
+            note = format!("{} {}", note.trim_end(), sources::curseforge::PICK_FOREVER);
+        }
         let mut folder_names: Vec<String> = fs.iter().map(|f| f.folder.clone()).collect();
         folder_names.sort();
         out.push(Package {
@@ -518,9 +580,9 @@ fn build_packages(st: &AppState, cat: &Catalog, folders: &[AddonFolder]) -> Vec<
                 (Some(_), _) => LOCAL_LABEL.to_string(),
                 (None, s) => s.as_ref().map(|s| s.label()).unwrap_or_default(),
             },
-            source_url: source
-                .as_ref()
-                .map(|s| s.url())
+            source_url: curse_link
+                .map(|l| l.url)
+                .or_else(|| source.as_ref().map(|s| s.url()))
                 .or_else(|| curse_id.map(|c| format!("https://www.curseforge.com/projects/{c}")))
                 .or_else(|| entry.and_then(|e| e.url.clone())),
             source,
@@ -528,6 +590,7 @@ fn build_packages(st: &AppState, cat: &Catalog, folders: &[AddonFolder]) -> Vec<
             catalog_id: entry.map(|e| e.id.clone()),
             notice,
             supports_forever,
+            forever_interface,
             managed: managed.is_some(),
             from_zip,
             missing_deps: missing,
@@ -540,6 +603,8 @@ fn build_packages(st: &AppState, cat: &Catalog, folders: &[AddonFolder]) -> Vec<
             update_available: false,
             status,
             note,
+            skipped: Vec::new(),
+            wrong_edition: None,
         });
     }
     out.sort_by_key(|a| a.name.to_ascii_lowercase());
@@ -642,13 +707,12 @@ fn apply_remote(pkg: &mut Package, mut remote: Remote, vouched: Option<bool>) {
     if remote.forever == Some(false) && vouched == Some(true) {
         remote.forever = None;
     }
-    let available = normalize_version(&remote.version);
     let same = [
         pkg.installed_version.as_deref(),
         pkg.installed_bundle_version.as_deref(),
         pkg.installed_curse_file.as_deref(),
     ]
-    .into_iter().flatten().any(|v| normalize_version(v) == available);
+    .into_iter().flatten().any(|v| sources::same_version(v, &remote.version));
     pkg.update_available = !same;
     pkg.status = if same { "ok".into() } else { "update".into() };
     pkg.note = match remote.forever {
@@ -760,7 +824,26 @@ fn later_version(installed: &str, remote: &str) -> bool {
 /// published. Reads the update-check batch that is already in memory: no extra
 /// request, nothing written to disk, and never a download link.
 fn curse_listing_into(pkg: &mut Package, prerelease: bool) {
-    let Some(id) = pkg.curse_id else { return };
+    let Some(id) = pkg.curse_id.or(match &pkg.source {
+        Some(Source::Curse(c)) => Some(*c),
+        _ => None,
+    }) else {
+        return;
+    };
+    // The update check's batch is in the cache now: point the row at the exact
+    // Forever file, or at the file list with a line saying which one to pick.
+    let link = sources::curseforge::link_for(id, pkg.source_url.as_deref(), prerelease);
+    let pick = sources::curseforge::PICK_FOREVER;
+    let exact = link.exact;
+    // A zip install's note is about the zip; the hint joins it only when an
+    // update is reported below.
+    let zip = pkg.from_zip.is_some();
+    if link.exact && !zip {
+        pkg.note = pkg.note.replace(pick, "").trim_end().to_string();
+    } else if !link.exact && !zip && !pkg.note.contains(pick) {
+        pkg.note = format!("{} {pick}", pkg.note.trim_end()).trim_start().to_string();
+    }
+    pkg.source_url = Some(link.url);
     let Some(listing) = sources::curseforge::cached_info(id)
         .and_then(|m| sources::curseforge::latest_listing(&m, prerelease))
     else {
@@ -775,17 +858,18 @@ fn curse_listing_into(pkg: &mut Package, prerelease: bool) {
     let same = installed
         .iter()
         .chain(pkg.installed_curse_file.iter())
-        .any(|v| normalize_version(v) == normalize_version(&listing.version));
+        .any(|v| sources::same_version(v, &listing.version));
     if same {
         return;
     }
     match installed.as_deref() {
         Some(have) if later_version(have, &listing.version) => {
             pkg.status = "curse-update".into();
-            pkg.note = format!(
-                "{} is on CurseForge; you have {have}. Open its page to download it, then use Install from zip.",
-                listing.version
-            );
+            pkg.note = if exact {
+                format!("{} is on CurseForge; you have {have}. The CurseForge link downloads it; then use Install from zip.", listing.version)
+            } else {
+                format!("{} is on CurseForge; you have {have}. {pick} Then use Install from zip.", listing.version)
+            };
         }
         // A zip's own note says where its files came from, which matters more
         // than a listing that is not newer.
@@ -904,12 +988,19 @@ struct Settings {
     check_every_hours: u32,
     /// When an update check last ran, in seconds since 1970 (0 = never).
     last_update_check: u64,
+    /// Back up WTF automatically before updating.
+    backup_before_update: bool,
+    /// The game client's version and interface number ("1.60.1", 16001), when
+    /// the launcher's .build.info says.
+    client_version: Option<String>,
+    client_interface: Option<u32>,
 }
 
 #[tauri::command]
 async fn get_settings(app: State<'_, Shared>) -> Result<Settings, String> {
     let st = app.state.lock().await.clone();
     let install = st.install_path.as_deref().and_then(|p| wow::describe_install(Path::new(p)));
+    let client = st.install_path.as_deref().and_then(|p| wow::client_interface(Path::new(p)));
     let cat = app.catalog.lock().await.clone();
     Ok(Settings {
         version: selfupdate::version().into(),
@@ -932,6 +1023,9 @@ async fn get_settings(app: State<'_, Shared>) -> Result<Settings, String> {
         secret_store: app.secrets.as_ref().ok().map(|s| s.label().to_string()),
         auto_update: st.auto_update,
         self_update: selfupdate::enabled(),
+        backup_before_update: !st.skip_auto_backup,
+        client_version: client.as_ref().map(|c| c.0.clone()),
+        client_interface: client.map(|c| c.1),
         recycle_label: recycle::label().into(),
         network: st.network.clone(),
         check_every_hours: st.check_every_hours,
@@ -1023,12 +1117,79 @@ async fn backup_wtf(app: State<'_, Shared>) -> Result<BackupResult, String> {
 }
 
 async fn do_backup(app: &App) -> Result<BackupResult, String> {
+    make_backup(app, false).await
+}
+
+/// One automatic backup per update round: Update all runs several updates in
+/// parallel and only the first one inside this window makes a backup.
+const AUTO_BACKUP_GAP_SECS: u64 = 15 * 60;
+/// Automatic backups kept; older ones are deleted. Manual backups are never touched.
+const AUTO_BACKUPS_KEPT: usize = 5;
+
+/// Zip WTF before an update unless the user switched it off. Never blocks the
+/// update: an update does not touch WTF, so a failed backup is logged and the
+/// update goes ahead. Returns the archive path when one was made.
+async fn auto_backup(app: &App) -> Option<String> {
+    let now = state::now_secs();
+    // Claim the round atomically (the settings file lock serialises parallel updates).
+    let claimed = change_settings(app, |st| {
+        if st.skip_auto_backup || now.saturating_sub(st.last_auto_backup) < AUTO_BACKUP_GAP_SECS {
+            return false;
+        }
+        st.last_auto_backup = now;
+        true
+    })
+    .await
+    .unwrap_or(false);
+    if !claimed {
+        return None;
+    }
+    match make_backup(app, true).await {
+        Ok(b) => {
+            if let Some(dir) = Path::new(&b.path).parent() {
+                prune_auto_backups(dir, AUTO_BACKUPS_KEPT);
+            }
+            Some(b.path)
+        }
+        Err(e) => {
+            logi!("automatic WTF backup skipped: {e}");
+            None
+        }
+    }
+}
+
+fn is_auto_backup(name: &str) -> bool {
+    name.starts_with("WTF-") && name.contains("-auto-") && name.ends_with(".zip")
+}
+
+/// Delete all but the newest `keep` automatic backups (names sort by time).
+fn prune_auto_backups(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut autos: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(is_auto_backup))
+        .collect();
+    autos.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    let excess = autos.len().saturating_sub(keep);
+    for old in autos.into_iter().take(excess) {
+        match std::fs::remove_file(&old) {
+            Ok(()) => logi!("removed old automatic backup {}", old.display()),
+            Err(e) => loge!("could not remove {}: {e}", old.display()),
+        }
+    }
+}
+
+async fn make_backup(app: &App, auto: bool) -> Result<BackupResult, String> {
     let install = current_install(app).await?;
     let src = Path::new(&install).join("WTF");
     if !src.is_dir() {
         return Err("No WTF folder in the game folder yet (start WoW once first)".into());
     }
-    let flavor = folder_name(&install).trim_matches('_').to_string();
+    let mut flavor = folder_name(&install).trim_matches('_').to_string();
+    if auto {
+        flavor.push_str("-auto");
+    }
     let stamp = chrono_stamp();
     let dir = dirs::document_dir().unwrap_or_else(AppState::dir).join("AddonForge backups");
     // Never overwrite an earlier backup from the same minute.
@@ -1088,6 +1249,7 @@ async fn set_prefs(
     allow_prerelease: Option<bool>,
     auto_update: Option<bool>,
     check_every_hours: Option<u32>,
+    backup_before_update: Option<bool>,
 ) -> Result<(), String> {
     if let Some(h) = check_every_hours {
         if !state::CHECK_INTERVALS.contains(&h) {
@@ -1098,6 +1260,10 @@ async fn set_prefs(
         if let Some(v) = check_every_hours {
             st.check_every_hours = v;
             logi!("check_every_hours = {v}");
+        }
+        if let Some(v) = backup_before_update {
+            st.skip_auto_backup = !v;
+            logi!("backup_before_update = {v}");
         }
         if let Some(v) = allow_prerelease {
             st.allow_prerelease = v;
@@ -1146,13 +1312,18 @@ async fn scan_packages(app: &App) -> Result<Vec<Package>, String> {
     let install = current_install(app).await?;
     let addons = addons_dir(&install);
     let cat = catalog_cached(app).await;
-    let folders = tokio::task::spawn_blocking(move || wow::scan_addons(Path::new(&install)))
-        .await
-        .map_err(err)?;
+    let (folders, flavor, client) = tokio::task::spawn_blocking(move || {
+        let root = Path::new(&install);
+        let flavor = wow::describe_install(root).map(|i| i.flavor).unwrap_or_default();
+        (wow::scan_addons(root), flavor, wow::client_interface(root).map(|c| c.1))
+    })
+    .await
+    .map_err(err)?;
     let mut folders = folders;
     apply_fingerprint_matches(&addons, &mut folders);
     let st = app.state.lock().await.clone();
     let mut pkgs = build_packages(&st, &cat, &folders);
+    mark_wrong_edition(&mut pkgs, &folders, &flavor, client);
     for p in &mut pkgs {
         if let Some(Source::Curse(id)) = p.source {
             p.installed_curse_file =
@@ -1291,6 +1462,32 @@ async fn install_from(
     asset_hint: Option<&str>,
     allow_non_forever: bool,
 ) -> Result<Installed, String> {
+    install_reporting(app, key, src, asset_hint, allow_non_forever).await.map(|(rec, _)| rec)
+}
+
+/// Install, then hand the UI the refreshed row plus any helper scripts the
+/// safety scan left out, so it can say so.
+async fn install_package(
+    app: &App,
+    key: &str,
+    src: &Source,
+    asset_hint: Option<&str>,
+    allow_non_forever: bool,
+) -> Result<Package, String> {
+    let (_, skipped) = install_reporting(app, key, src, asset_hint, allow_non_forever).await?;
+    let mut p = refreshed(app, key).await?;
+    p.skipped = skipped;
+    Ok(p)
+}
+
+/// `install_from`, also returning the helper scripts left out of the zip.
+async fn install_reporting(
+    app: &App,
+    key: &str,
+    src: &Source,
+    asset_hint: Option<&str>,
+    allow_non_forever: bool,
+) -> Result<(Installed, Vec<String>), String> {
     let install = current_install(app).await?;
     let addons = addons_dir(&install);
     let st = app.state.lock().await.clone();
@@ -1363,7 +1560,7 @@ async fn install_from(
     };
     let addons2 = addons.clone();
     // A zip install of the same addon gives way to its real source: see `takeover_plan`.
-    let (folders, taken_over) = tokio::task::spawn_blocking(move || {
+    let (placed, taken_over) = tokio::task::spawn_blocking(move || {
         install::place_planned(&zip, &addons2, |found| Ok(takeover_plan(&fresh, protected, found)))
     })
     .await
@@ -1376,7 +1573,7 @@ async fn install_from(
         source: src.kind().into(),
         source_id: src.id(),
         version: remote.version.clone(),
-        folders,
+        folders: placed.folders,
         installed_at: state::now_secs(),
     };
     let (key_owned, rec_saved, from) = (key.to_string(), rec.clone(), taken_over.clone());
@@ -1386,7 +1583,7 @@ async fn install_from(
         logi!("{key} replaces {old}, which was installed from a zip file");
     }
     logi!("installed {key} {} ({} folders)", rec.version, rec.folders.len());
-    Ok(rec)
+    Ok((rec, placed.skipped))
 }
 
 /// The folder owners a download from a real source must not replace, and the
@@ -1528,8 +1725,8 @@ fn place_local_zip(
     cat: &Catalog,
     allow_non_forever: bool,
 ) -> Result<(String, Installed), String> {
-    let (folders, (key, version)) = install::place_planned(staged, &addons_dir(install), |found| {
-        let read: Vec<AddonFolder> = found.iter().filter_map(|(path, name)| wow::read_folder(path, name)).collect();
+    let (placed, (key, version)) = install::place_planned(staged, &addons_dir(install), |found| {
+        let read: Vec<AddonFolder> = found.iter().filter_map(|(path, name)| wow::read_addon_dir(path, name)).collect();
         // A zip says nothing about flavours except through its TOCs.
         if !allow_non_forever && !read.iter().any(|f| f.supports_forever()) {
             anyhow::bail!("NOT_FOREVER");
@@ -1543,7 +1740,7 @@ fn place_local_zip(
         source: LOCAL_SOURCE.into(),
         source_id: file_name.to_string(),
         version,
-        folders,
+        folders: placed.folders,
         installed_at: state::now_secs(),
     };
     Ok((key, rec))
@@ -1640,8 +1837,8 @@ async fn update_package(
     let src = update_source(&pkg)?;
     let cat = catalog_cached(&app).await;
     let (hint, _) = entry_hint(&cat, &pkg);
-    install_from(&app, &key, &src, hint.as_deref(), allow_non_forever.unwrap_or(false)).await?;
-    refreshed(&app, &key).await
+    auto_backup(&app).await;
+    install_package(&app, &key, &src, hint.as_deref(), allow_non_forever.unwrap_or(false)).await
 }
 
 #[derive(Serialize, Clone)]
@@ -1657,6 +1854,49 @@ struct CatalogRow {
 
 fn installed_catalog_ids(packages: Vec<Package>) -> Vec<String> {
     packages.into_iter().filter_map(|p| p.catalog_id).collect()
+}
+
+/// CurseForge's all-time download counts for catalogue entries that have a
+/// CurseForge id, so "Most downloaded" ranks them alongside CurseForge's own
+/// rows. One batched request (cached in memory for a few minutes, like every
+/// CurseForge answer); nothing is written to disk.
+#[tauri::command]
+async fn catalog_curse_downloads(app: State<'_, Shared>) -> Result<HashMap<String, u64>, String> {
+    // Offline or CurseForge switched off: no counts, and nothing is asked.
+    if !sources::curseforge::available() || app.net.refusal(net::Purpose::CurseForge).is_some() {
+        return Ok(HashMap::new());
+    }
+    let cat = catalog_cached(&app).await;
+    let mut ids: Vec<u64> = cat.addons.iter().filter_map(|e| e.curse).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if let Err(e) = sources::curseforge::prefetch(&app.net, &ids).await {
+        loge!("curseforge catalogue counts: {e}");
+    }
+    Ok(cat
+        .addons
+        .iter()
+        .filter_map(|e| {
+            let m = sources::curseforge::cached_info(e.curse?)?;
+            Some((e.id.clone(), m.download_count))
+        })
+        .collect())
+}
+
+/// Where each link-only catalogue entry's CurseForge link should go: the
+/// exact Forever file when CurseForge's record is cached (it is after
+/// `catalog_curse_downloads`), else the file list. No request of its own.
+#[tauri::command]
+async fn catalog_curse_links(app: State<'_, Shared>) -> Result<HashMap<String, sources::curseforge::GetLink>, String> {
+    let cat = catalog_cached(&app).await;
+    let prerelease = app.state.lock().await.allow_prerelease;
+    let curse_usable = sources::curseforge::available();
+    Ok(cat
+        .addons
+        .iter()
+        .filter(|e| e.curse.is_some() && e.github.is_none() && e.wowi.is_none() && e.tukui.is_none() && (e.curse_locked || !curse_usable))
+        .map(|e| (e.id.clone(), sources::curseforge::link_for(e.curse.unwrap(), e.url.as_deref(), prerelease)))
+        .collect())
 }
 
 #[tauri::command]
@@ -1793,12 +2033,35 @@ async fn catalog_icons(app: State<'_, Shared>, ids: Vec<String>) -> Result<HashM
 /// for now (README excerpt and its first screenshot); other sources return
 /// nothing and the UI shows the catalogue description and a link.
 #[tauri::command]
-async fn addon_details(app: State<'_, Shared>, id: String) -> Result<icons::Details, String> {
+async fn addon_details(app: State<'_, Shared>, id: String, curse: Option<u64>) -> Result<icons::Details, String> {
     let cat = catalog_cached(&app).await;
-    let Some(e) = cat.addons.iter().find(|e| e.id == id) else { return Ok(icons::Details::default()) };
-    match &e.github {
-        Some(repo) => Ok(icons::github_details(&app.net, repo).await),
-        None => Ok(icons::Details::default()),
+    let entry = cat.addons.iter().find(|e| e.id == id);
+    if let Some(repo) = entry.and_then(|e| e.github.as_ref()) {
+        return Ok(icons::github_details(&app.net, repo).await);
+    }
+    // CurseForge: the catalogue's id, else the one the installed row carries.
+    let Some(curse) = entry.and_then(|e| e.curse).or(curse) else { return Ok(icons::Details::default()) };
+    if !sources::curseforge::available() {
+        return Ok(icons::Details::default());
+    }
+    let prerelease = app.state.lock().await.allow_prerelease;
+    match sources::curseforge::changelog(&app.net, curse, prerelease).await {
+        Ok(Some(c)) => Ok(curse_details(c)),
+        Ok(None) => Ok(icons::Details::default()),
+        Err(e) => {
+            logi!("CurseForge changelog for {curse}: {e}");
+            Ok(icons::Details::default())
+        }
+    }
+}
+
+fn curse_details(c: sources::curseforge::Changelog) -> icons::Details {
+    let text = icons::release_notes(&sources::curseforge::changelog_text(&c.html));
+    icons::Details {
+        summary: Some(c.summary).filter(|s| !s.is_empty()),
+        image: None,
+        changelog: Some(text).filter(|t| !t.is_empty()),
+        changelog_version: Some(c.version).filter(|v| !v.is_empty()),
     }
 }
 
@@ -1873,7 +2136,15 @@ async fn curse_search(
                 authors: m.authors.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
                 category: m.categories.first().map(|c| c.name.clone()).unwrap_or_default(),
                 downloads: m.download_count,
-                url: if m.links.website_url.is_empty() { sources::curseforge::project_url(m.id) } else { m.links.website_url.clone() },
+                // Rows we can't install link to the exact Forever file, not the
+                // project page whose main Download button is often Retail.
+                url: if installable {
+                    if m.links.website_url.is_empty() { sources::curseforge::project_url(m.id) } else { m.links.website_url.clone() }
+                } else {
+                    sources::curseforge::get_link(&m, st.allow_prerelease)
+                        .unwrap_or_else(|| sources::curseforge::fallback_link(m.id, Some(&m.links.website_url)))
+                        .url
+                },
                 installable,
                 link_reason,
                 catalog_id: entry.map(|e| e.id.clone()),
@@ -1899,8 +2170,7 @@ async fn install_curse(
     let st = app.state.lock().await.clone();
     let src = Source::Curse(id);
     let key = key_for_source(&cat, &st, &src, None);
-    install_from(&app, &key, &src, None, allow_non_forever.unwrap_or(false)).await?;
-    refreshed(&app, &key).await
+    install_package(&app, &key, &src, None, allow_non_forever.unwrap_or(false)).await
 }
 
 /// What the UI needs after the CurseForge key changed.
@@ -2005,8 +2275,7 @@ async fn install_catalog(
             .ok_or_else(|| "This catalogue entry has no downloadable source".to_string())?,
     };
     let key = key_for_source(&cat, &st, &src, None);
-    install_from(&app, &key, &src, e.asset_hint.as_deref(), allow_non_forever.unwrap_or(false)).await?;
-    refreshed(&app, &key).await
+    install_package(&app, &key, &src, e.asset_hint.as_deref(), allow_non_forever.unwrap_or(false)).await
 }
 
 /// Install straight from a source the user typed or imported.
@@ -2021,8 +2290,7 @@ async fn install_source(
     let cat = catalog_cached(&app).await;
     let st = app.state.lock().await.clone();
     let key = key_for_source(&cat, &st, &source, key.as_deref());
-    install_from(&app, &key, &source, None, allow_non_forever.unwrap_or(false)).await?;
-    refreshed(&app, &key).await
+    install_package(&app, &key, &source, None, allow_non_forever.unwrap_or(false)).await
 }
 
 /// Install a zip the user picked or dropped on the window. See `install_local`.
@@ -2063,7 +2331,7 @@ fn preview_zip_file(
     let looked = (|| {
         let sha256 = install::sha256_file(&staged)?;
         install::inspect(&staged, tmp, |found| {
-            let read: Vec<AddonFolder> = found.iter().filter_map(|(p, n)| wow::read_folder(p, n)).collect();
+            let read: Vec<AddonFolder> = found.iter().filter_map(|(p, n)| wow::read_addon_dir(p, n)).collect();
             let forever = read.iter().any(|f| f.supports_forever());
             let (protected, key, version) = local_plan(st, cat, install, &read)?;
             let mut folders = Vec::new();
@@ -2139,8 +2407,7 @@ async fn install_github(
     let src = Source::Github(repo);
     let st = app.state.lock().await.clone();
     let key = key_for_source(&cat, &st, &src, None);
-    install_from(&app, &key, &src, None, allow_non_forever.unwrap_or(false)).await?;
-    refreshed(&app, &key).await
+    install_package(&app, &key, &src, None, allow_non_forever.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -2251,9 +2518,9 @@ struct ExportItem {
     key: String,
     #[serde(default)]
     source: Option<Source>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     version: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     folders: Vec<String>,
 }
 
@@ -2308,8 +2575,14 @@ struct ImportRow {
 async fn import_list(app: State<'_, Shared>, path: String) -> Result<Vec<ImportRow>, String> {
     let bytes = std::fs::read(&path).map_err(err)?;
     let file: ExportFile = serde_json::from_slice(&bytes).map_err(|e| format!("not an AddonForge list: {e}"))?;
-    let have: Vec<String> = scan_packages(&app).await?.into_iter().map(|p| p.key).collect();
-    let cat = catalog_cached(&app).await;
+    import_plan(&app, file).await
+}
+
+/// What an imported list would do: which addons are already here, which can be
+/// installed and why the rest can't. Untrusted input: every source is checked.
+async fn import_plan(app: &App, file: ExportFile) -> Result<Vec<ImportRow>, String> {
+    let have: Vec<String> = scan_packages(app).await?.into_iter().map(|p| p.key).collect();
+    let cat = catalog_cached(app).await;
     let st = app.state.lock().await.clone();
     Ok(file
         .addons
@@ -2358,6 +2631,90 @@ async fn set_network(app: State<'_, Shared>, network: net::Policy) -> Result<net
 #[tauri::command]
 fn network_activity(app: State<'_, Shared>) -> net::Snapshot {
     app.net.snapshot()
+}
+
+// ---------------------------------------------------------------- share codes
+//
+// The addon list as one line of text people can paste into Discord: "AF1:"
+// + base64url(deflate(JSON)). Names, keys and sources only (no versions,
+// folders or settings). Nothing goes to a server; pasting a code shows the
+// same plan as importing a file, and nothing installs until the user says so.
+
+const SHARE_PREFIX: &str = "AF1:";
+const SHARE_MAX_CHARS: usize = 64 * 1024;
+const SHARE_MAX_JSON: u64 = 512 * 1024;
+const SHARE_MAX_ADDONS: usize = 500;
+
+fn encode_share(file: &ExportFile) -> Result<String, String> {
+    use base64::Engine;
+    use std::io::Write;
+    let json = serde_json::to_vec(file).map_err(err)?;
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    z.write_all(&json).map_err(err)?;
+    let packed = z.finish().map_err(err)?;
+    Ok(format!("{SHARE_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(packed)))
+}
+
+fn decode_share(code: &str) -> Result<ExportFile, String> {
+    use base64::Engine;
+    use std::io::Read;
+    const BAD: &str = "That isn't an AddonForge share code (they start with AF1:)";
+    let code: String = code.trim().trim_matches('`').chars().filter(|c| !c.is_whitespace()).collect();
+    // A pasted share link: the code is everything after the last #, and some
+    // chat apps escape its colon.
+    let code = code.rsplit('#').next().unwrap_or_default().to_string();
+    let code = match code.get(..6) {
+        Some(p) if p.eq_ignore_ascii_case("AF1%3A") => format!("{SHARE_PREFIX}{}", &code[6..]),
+        _ => code,
+    };
+    if code.len() > SHARE_MAX_CHARS {
+        return Err("That share code is too long".into());
+    }
+    let body = code
+        .get(..SHARE_PREFIX.len())
+        .filter(|p| p.eq_ignore_ascii_case(SHARE_PREFIX))
+        .map(|_| &code[SHARE_PREFIX.len()..])
+        .ok_or(BAD)?;
+    let packed = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body.trim_end_matches('=')).map_err(|_| BAD)?;
+    let mut json = Vec::new();
+    flate2::read::DeflateDecoder::new(&packed[..])
+        .take(SHARE_MAX_JSON + 1)
+        .read_to_end(&mut json)
+        .map_err(|_| "That share code is damaged (was it copied in full?)")?;
+    if json.len() as u64 > SHARE_MAX_JSON {
+        return Err("That share code is too big".into());
+    }
+    let file: ExportFile = serde_json::from_slice(&json).map_err(|_| "That share code is damaged (was it copied in full?)")?;
+    if file.addons.len() > SHARE_MAX_ADDONS {
+        return Err("That share code lists too many addons".into());
+    }
+    Ok(file)
+}
+
+#[derive(Serialize)]
+struct ShareCode {
+    code: String,
+    link: String,
+    count: usize,
+}
+
+#[tauri::command]
+async fn share_code(app: State<'_, Shared>) -> Result<ShareCode, String> {
+    let mut data = export_data(&app).await?;
+    for a in &mut data.addons {
+        a.version = None;
+        a.folders.clear();
+    }
+    let count = data.addons.len();
+    let code = encode_share(&data)?;
+    // The fork publishes no website to show a code to people without the app,
+    // so the link is the code itself.
+    Ok(ShareCode { link: code.clone(), code, count })
+}
+
+#[tauri::command]
+async fn import_code(app: State<'_, Shared>, code: String) -> Result<Vec<ImportRow>, String> {
+    import_plan(&app, decode_share(&code)?).await
 }
 
 // ---------------------------------------------------------------- self-update
@@ -2721,8 +3078,27 @@ pub fn cli(args: &[String]) -> i32 {
                 let cat = catalog_cached(&app).await;
                 let (hint, _) = entry_hint(&cat, &pkg);
                 let force = args.iter().any(|a| a == "--force");
+                if let Some(b) = auto_backup(&app).await {
+                    logi!("automatic WTF backup: {b}");
+                }
                 let rec = install_from(&app, key, &src, hint.as_deref(), force).await?;
                 Ok(serde_json::to_value(rec).unwrap())
+            }
+            "share" => {
+                let mut data = export_data(&app).await?;
+                for a in &mut data.addons {
+                    a.version = None;
+                    a.folders.clear();
+                }
+                let code = encode_share(&data)?;
+                Ok(serde_json::json!({ "count": data.addons.len(), "link": code.clone(), "code": code }))
+            }
+            "share-open" => {
+                let code = args.get(1).ok_or("usage: share-open <code>")?;
+                let plan = import_plan(&app, decode_share(code)?).await?;
+                Ok(serde_json::to_value(plan.into_iter().map(|r| serde_json::json!({
+                    "name": r.name, "installed": r.installed, "installable": r.installable, "why": r.why,
+                })).collect::<Vec<_>>()).unwrap())
             }
             "install" => {
                 let id = args.get(1).ok_or("usage: install <catalog id>")?;
@@ -2754,7 +3130,16 @@ pub fn cli(args: &[String]) -> i32 {
                     "id": m.id, "name": m.name, "downloads": m.download_count,
                     "distribution": m.allow_mod_distribution,
                     "pick": format!("{:?}", sources::curseforge::pick_file(m, st.allow_prerelease)),
+                    "get": sources::curseforge::get_link(m, st.allow_prerelease),
                 })).collect()))
+            }
+            "changelog" => {
+                // Dry look at what the details window shows for a CurseForge project.
+                let id: u64 = args.get(1).and_then(|s| s.parse().ok()).ok_or("usage: changelog <curseforge project id>")?;
+                let prerelease = app.state.lock().await.allow_prerelease;
+                let c = sources::curseforge::changelog(&app.net, id, prerelease).await.map_err(err)?;
+                let d = c.map(curse_details).unwrap_or_default();
+                Ok(serde_json::json!({ "summary": d.summary, "version": d.changelog_version, "changelog": d.changelog }))
             }
             "curse" => {
                 let id: u64 = args.get(1).and_then(|s| s.parse().ok()).ok_or("usage: curse <project id> [--force]")?;
@@ -2910,6 +3295,8 @@ pub fn run() {
             network_activity,
             update_package,
             catalog_list,
+            catalog_curse_downloads,
+            catalog_curse_links,
             bundles,
             curse_search,
             install_curse,
@@ -2927,6 +3314,8 @@ pub fn run() {
             open_addons_folder,
             open_log,
             export_list,
+            share_code,
+            import_code,
             import_list,
             check_self_update,
             skip_self_update,
@@ -2954,6 +3343,75 @@ pub fn note_replace(old: std::path::PathBuf, marker: Option<std::path::PathBuf>)
 #[cfg(test)]
 mod tests {
     use sources::curseforge::FolderMatch;
+
+    fn share_item(name: &str, source: Option<Source>) -> ExportItem {
+        ExportItem { name: name.into(), key: format!("k:{name}"), source, version: None, folders: vec![] }
+    }
+
+    #[test]
+    fn share_codes_round_trip_and_stay_short() {
+        let addons: Vec<ExportItem> = (0..25)
+            .map(|i| share_item(&format!("Addon number {i}"), Some(Source::Github(format!("SomeAuthor/addon-{i}")))))
+            .chain([share_item("Details", Some(Source::Curse(61284))), share_item("Mine", None)])
+            .collect();
+        let file = ExportFile { addonforge: 1, flavor: "forever".into(), exported: 0, addons };
+        let code = encode_share(&file).unwrap();
+        assert!(code.starts_with("AF1:"));
+        assert!(code.len() < 2000, "fits in one Discord message: {}", code.len());
+        // Pasted with stray spaces, line breaks and Discord code backticks.
+        let messy = format!("`  {}\n{} `", &code[..40], &code[40..]);
+        let back = decode_share(&messy).unwrap();
+        assert_eq!(back.addons.len(), 27);
+        assert_eq!(back.addons[25].source, Some(Source::Curse(61284)));
+        assert_eq!(back.addons[26].source, None);
+        // A share link from another build's web page works too, with the colon escaped or not.
+        let page = "https://example.github.io/AddonForge/share.html#";
+        assert_eq!(decode_share(&format!("{page}{code}")).unwrap().addons.len(), 27);
+        let escaped = format!("{page}AF1%3a{}", &code[4..]);
+        assert_eq!(decode_share(&escaped).unwrap().addons.len(), 27);
+        assert!(decode_share("https://example.com/#nothing").is_err());
+    }
+
+    #[test]
+    fn bad_share_codes_are_refused() {
+        assert!(decode_share("hello").is_err());
+        assert!(decode_share("AF1:not base64 at all!!").is_err());
+        assert!(decode_share("AF1:AAAA").is_err());
+        assert!(decode_share(&format!("AF1:{}", "A".repeat(70_000))).is_err());
+        // A tiny code that inflates past the limit (a "zip bomb") is refused.
+        use base64::Engine;
+        use std::io::Write;
+        let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(&vec![b' '; 2 * 1024 * 1024]).unwrap();
+        let bomb = format!("AF1:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(z.finish().unwrap()));
+        assert!(bomb.len() < SHARE_MAX_CHARS);
+        assert_eq!(decode_share(&bomb).unwrap_err(), "That share code is too big");
+    }
+
+    #[test]
+    fn only_the_oldest_automatic_backups_are_pruned() {
+        let dir = std::env::temp_dir().join(format!("af-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for i in 0..7 {
+            let f = dir.join(format!("WTF-forever-auto-2026112{i}-1200.zip"));
+            std::fs::write(&f, "x").unwrap();
+            std::fs::File::options().write(true).open(&f).unwrap()
+                .set_modified(t0 + std::time::Duration::from_secs(i * 60)).unwrap();
+        }
+        std::fs::write(dir.join("WTF-forever-20261120-1200.zip"), "manual").unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        prune_auto_backups(&dir, 5);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left.len(), 7);
+        assert!(left.contains(&"WTF-forever-20261120-1200.zip".to_string()));
+        assert!(!left.contains(&"WTF-forever-auto-20261120-1200.zip".to_string()));
+        assert!(!left.contains(&"WTF-forever-auto-20261121-1200.zip".to_string()));
+        assert!(left.contains(&"WTF-forever-auto-20261126-1200.zip".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_fingerprint_release_needs_every_folder_of_the_package_to_agree() {
@@ -3184,6 +3642,36 @@ mod tests {
             forever_interface: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn installed_retail_addons_are_flagged_on_forever_but_classic_era_ones_are_not() {
+        let with = |name: &str, nums: &[u32]| AddonFolder {
+            interfaces: nums.to_vec(),
+            forever_interface: nums.iter().any(|n| wow::FOREVER_INTERFACE_RANGE.contains(n)),
+            ..folder(name, &[], None)
+        };
+        let folders = vec![
+            with("Leatrix_Plus", &[120007]),
+            with("OldClassic", &[11507]),
+            with("Questie", &[16001, 11507]),
+            with("NoNumbers", &[]),
+            with("MopThing", &[50500, 120007]),
+        ];
+        let mut pkgs = build_packages(&AppState::default(), &Catalog::default(), &folders);
+        mark_wrong_edition(&mut pkgs, &folders, "forever", Some(16001));
+        let flag = |n: &str| pkgs.iter().find(|p| p.name == n).unwrap().wrong_edition.clone();
+        assert_eq!(flag("Leatrix_Plus").as_deref(), Some("Retail 12.0.7"));
+        assert_eq!(flag("MopThing").as_deref(), Some("Mists Classic 5.5.0, Retail 12.0.7"));
+        assert_eq!(flag("OldClassic"), None, "Classic Era addons load as out of date on Forever");
+        assert_eq!(flag("Questie"), None);
+        assert_eq!(flag("NoNumbers"), None, "can't tell, so no flag");
+
+        // Another game: compared by the client's own number.
+        let mut pkgs = build_packages(&AppState::default(), &Catalog::default(), &folders);
+        mark_wrong_edition(&mut pkgs, &folders, "retail", Some(120007));
+        assert_eq!(pkgs.iter().find(|p| p.name == "Leatrix_Plus").unwrap().wrong_edition, None);
+        assert!(pkgs.iter().find(|p| p.name == "OldClassic").unwrap().wrong_edition.is_some());
     }
 
     fn grouped_folder(name: &str, deps: &[&str], group: &str) -> AddonFolder {
@@ -3574,7 +4062,7 @@ mod tests {
                 archive.write_all(contents.as_bytes()).unwrap();
             }
             archive.finish().unwrap();
-            let mut folders = install::place(&zip_path, &addons, &protected).unwrap();
+            let mut folders = install::place(&zip_path, &addons, &protected).unwrap().folders;
             folders.sort();
             assert_eq!(folders, vec!["Atlas", "AtlasData", "AtlasLayout"]);
             assert_eq!(fs::read_to_string(addons.join("AtlasData").join("data.lua")).unwrap(), format!("database {data_version}"));
@@ -3642,6 +4130,26 @@ mod tests {
         assert_eq!(pkgs[0].folders, vec![
             "EllesmereUI", "EllesmereUIActionBars", "EllesmereUILocales", "EllesmereUIOptions",
         ]);
+    }
+
+    #[test]
+    fn plugins_with_their_own_wago_id_join_their_parent() {
+        let catalog: Catalog = serde_json::from_str(r#"{"addons":[
+            {"id":"details","name":"Details!","folders":["Details"],"curse":61284}
+        ]}"#).unwrap();
+        let mut details = folder("Details", &[], None);
+        details.curse = Some(61284);
+        let mut streamer = folder("Details_Streamer", &["Details"], None);
+        streamer.wago = Some("VBNB9MGx".into());
+        let mut other = folder("Plater", &["Details"], None);
+        other.wago = Some("plater-id".into());
+        let folders = vec![details, folder("Details_DataStorage", &["Details"], None), streamer, other];
+        let pkgs = build_packages(&AppState::default(), &catalog, &folders);
+        assert_eq!(pkgs.len(), 2);
+        let d = pkgs.iter().find(|p| p.key == "cat:details").unwrap();
+        assert_eq!(d.folders, vec!["Details", "Details_DataStorage", "Details_Streamer"]);
+        // A Wago-tagged addon that merely depends on Details stays its own row.
+        assert!(pkgs.iter().any(|p| p.key == "wago:plater-id" && p.folders == vec!["Plater"]));
     }
 
     #[test]
@@ -3861,6 +4369,28 @@ mod moved_repo_tests {
         // The old name matches whatever its case.
         let src = pick_source(Some(&e), &AddonFolder::default(), Some(&saved("WowAddonMaker/easyfind")));
         assert!(matches!(src, Some(Source::Github(r)) if r == "fallenguards/EasyFind"));
+    }
+
+    #[test]
+    fn a_saved_install_on_a_deleted_repo_stops_asking_github() {
+        // MinimapButtonButton: the repo is gone and CurseForge opts out.
+        let gone = CatalogEntry {
+            id: "minimap-button-button".into(),
+            name: "MinimapButtonButton".into(),
+            curse: Some(446096),
+            curse_locked: true,
+            github_gone: vec!["syndenbock/MinimapButtonButton".into()],
+            ..Default::default()
+        };
+        let src = pick_source(Some(&gone), &AddonFolder::default(), Some(&saved("Syndenbock/minimapbuttonbutton")));
+        assert!(!matches!(src, Some(Source::Github(_))), "{src:?}");
+        // With another source in the entry, that one is used.
+        let wowi = CatalogEntry { wowi: Some(12345), ..gone.clone() };
+        let src = pick_source(Some(&wowi), &AddonFolder::default(), Some(&saved("syndenbock/MinimapButtonButton")));
+        assert!(matches!(src, Some(Source::Wowi(12345))), "{src:?}");
+        // A different repo the user chose is untouched.
+        let src = pick_source(Some(&gone), &AddonFolder::default(), Some(&saved("someone/MinimapButtonButton")));
+        assert!(matches!(src, Some(Source::Github(r)) if r == "someone/MinimapButtonButton"));
     }
 
     #[test]
@@ -4148,8 +4678,9 @@ mod local_zip_tests {
         let v2 = toc("1.1");
         let release = s.zip("release.zip", &[("Foo-1.1/Foo.toc", v2.as_bytes()), ("Foo-1.1/new.lua", b"new")]);
         let protected = protected_package_folders(&st, &[], &key);
-        let (folders, taken) =
+        let (placed, taken) =
             install::place_planned(&release, &s.addons(), |found| Ok(takeover_plan(&st, protected, found))).unwrap();
+        let folders = placed.folders;
         assert_eq!(taken.as_deref(), Some("folder:Foo"));
         let rec = Installed { source: src.kind().into(), source_id: src.id(), version: "1.1".into(), folders, installed_at: 0 };
         record_taking_over(&mut st, &key, &rec, taken.as_deref());
@@ -4321,7 +4852,10 @@ mod local_zip_tests {
         };
         let newer = from_zip(990011);
         assert_eq!(newer.status, "curse-update");
-        assert_eq!(newer.note, "NetherSuite-1.3.0 is on CurseForge; you have 1.2.3. Open its page to download it, then use Install from zip.");
+        assert_eq!(
+            newer.note,
+            "NetherSuite-1.3.0 is on CurseForge; you have 1.2.3. On CurseForge, pick the file marked Forever, not the main Download button. Then use Install from zip."
+        );
         assert_eq!(newer.source, None, "reported, never offered as an update");
         assert!(update_source(&newer).is_err());
         for id in [990012, 990013] {

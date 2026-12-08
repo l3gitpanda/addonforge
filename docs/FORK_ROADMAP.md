@@ -244,9 +244,14 @@ its `.sig` byte for byte (the fork verifies them with upstream's key); route
 any new request through `net::Net` with a `Purpose`, and run clippy, since
 upstream's code is not linted with `-D warnings`.
 
-Last synced: `73fdbd5`, 13 November 2026. Not taken: `2f79b0a` (upstream's
-zip install). Worth borrowing from it later: it shows the folders a zip will
-add or replace and asks before installing.
+Last synced: `9b59c50`, 7 December 2026. Not taken: upstream's zip install
+(`2f79b0a`, and its later preview and multi-zip changes); the website
+(`site/`, `scripts/build-site.js`, the Website workflow) and the share page
+links point at; winget manifests and `scripts/winget-pr.mjs`; `build.ps1`
+signing as the original publisher; the weekly catalogue-check workflow, which
+opens issues on a catalogue the fork only mirrors. Share codes are shared as
+the bare code. Worth borrowing later: upstream's zip preview warns when a
+folder's TOC is for another edition, by name ("made for Retail 12.1.7").
 
 ## Next, in order
 

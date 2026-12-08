@@ -69,6 +69,14 @@ pub struct AppState {
     /// When an update check last ran (seconds since 1970); 0 for never.
     #[serde(default)]
     pub last_update_check: u64,
+    /// The user switched OFF the automatic WTF backup before updates (stored
+    /// negated so a fresh or older state file means "back up").
+    #[serde(default)]
+    pub skip_auto_backup: bool,
+    /// When the last automatic WTF backup was made (seconds), so Update all
+    /// makes one backup rather than one per addon.
+    #[serde(default)]
+    pub last_auto_backup: u64,
 }
 
 /// The intervals Settings offers for the automatic check, in hours.
@@ -79,6 +87,7 @@ pub const CHECK_INTERVALS: [u32; 5] = [0, 6, 12, 24, 168];
 pub fn check_due(every_hours: u32, last_check: u64, now: u64) -> bool {
     every_hours == 0 || last_check > now || now - last_check >= u64::from(every_hours) * 3600
 }
+
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
