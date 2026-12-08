@@ -1275,7 +1275,11 @@ async fn check_updates(app: State<'_, Shared>, automatic: Option<bool>) -> Resul
     // Offline nothing was asked, so the next automatic check is still due.
     if !app.net.policy().offline {
         let now = state::now_secs();
-        change_settings(&app, move |st| st.last_update_check = now).await?;
+        // The check itself worked: a settings file that cannot be written now
+        // costs only an earlier next check, not this check's results.
+        if let Err(e) = change_settings(&app, move |st| st.last_update_check = now).await {
+            loge!("could not record the time of this update check: {e}");
+        }
     }
     Ok(pkgs)
 }

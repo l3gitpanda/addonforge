@@ -798,6 +798,19 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
     ? [{ key: 'u', name: 'U', folders: ['U'], source: true, status: 'update', supports_forever: true, missing_deps: [] }] : []);
   await run('autoCheck()');
   assert.equal(element('toast').textContent, '1 update available');
+  // A check that fails is tried again later: a background check must not stop
+  // for the rest of the session because one attempt failed.
+  run(`settings.check_every_hours = 6; settings.last_update_check = ${nowSecs() - 7 * hour}; clearTimeout(autoCheckTimer); autoCheckTimer = null;`);
+  invokeReply = (command) => command === 'check_updates' ? Promise.reject('could not read the AddOns folder') : Promise.resolve([]);
+  await run('autoCheck()');
+  assert.match(element('toast').textContent, /could not read the AddOns folder/);
+  assert.notEqual(run('autoCheckTimer'), null, 'a failed automatic check leaves the next try scheduled');
+  const wait = [];
+  const realSetTimeout = context.setTimeout;
+  context.setTimeout = (fn, ms) => { wait.push(ms); return realSetTimeout(() => {}, 0); };
+  run('scheduleAutoCheck(RETRY_AFTER_FAILURE)');
+  context.setTimeout = realSetTimeout;
+  assert.equal(wait.at(-1), 15 * 60 * 1000, 'not sooner than 15 minutes, even though the check is overdue');
   // Every launch (no interval) never leaves a timer; offline or switched off neither.
   run(`settings.check_every_hours = 0; scheduleAutoCheck();`);
   assert.equal(run('autoCheckTimer'), null);

@@ -514,13 +514,18 @@ async function autoCheck({ atLaunch = false } = {}) {
 const launchCheck = () => autoCheck({ atLaunch: true });
 
 let autoCheckTimer = null;
-/// With an interval set, check again once it has passed, while the app stays open.
-function scheduleAutoCheck() {
+/// After a failed check the next try waits this long, not a minute: whatever
+/// went wrong gets time to pass, and a lasting failure is not retried nonstop.
+const RETRY_AFTER_FAILURE = 15 * 60 * 1000;
+
+/// With an interval set, check again once it has passed, while the app stays
+/// open; never sooner than `minWait` from now.
+function scheduleAutoCheck(minWait = 60 * 1000) {
   clearTimeout(autoCheckTimer);
   autoCheckTimer = null;
   const net = settings?.network;
   if (!checkEvery() || !net || net.offline || net.launch_check === false) return;
-  const wait = Math.max(lastCheckMs() + checkEvery() * HOUR - Date.now(), 60 * 1000);
+  const wait = Math.max(lastCheckMs() + checkEvery() * HOUR - Date.now(), minWait);
   autoCheckTimer = setTimeout(runScheduledCheck, Math.min(wait, 2 ** 31 - 1));
 }
 
@@ -558,6 +563,9 @@ async function checkUpdates(automatic = false, { quiet = false } = {}) {
     } else toast(n ? `${n} update${n === 1 ? "" : "s"} available` : unchecked ? `Check complete. ${unchecked} addon${unchecked === 1 ? " could" : "s could"} not be verified.` : "All checked addons are up to date");
   } catch (err) {
     toast(String(err), true);
+    // The timer that started an automatic check has fired; without a new one,
+    // checks would stop until the app restarts. Try again later.
+    scheduleAutoCheck(RETRY_AFTER_FAILURE);
   } finally {
     $("btn-check").textContent = "Check for updates";
     setBusy(false);
