@@ -13,7 +13,9 @@ Each release lists SHA-256 checksums in `SHA256SUMS.txt`.
 
 The Windows files are not code-signed, so SmartScreen may show an unknown-publisher warning.
 
-![AddonForge showing installed addons with update status](docs/screenshot.png)
+![AddonForge: Find addons, the catalogue and CurseForge in one list](docs/screenshot.png)
+
+![AddonForge: Starter packs for people new to addons](docs/screenshot-packs.png)
 
 - **Light.** A single exe on top of the WebView2 that Windows already has. No bundled browser.
 - **Private.** No account, no ads, no analytics, no server of ours in the loop. The app talks only to the sites addons are published on (GitHub, Wago, WoWInterface, TukUI, CurseForge), plus this project's GitHub repo for the catalogue. The full list is under [Privacy](#code-signing-policy).
@@ -37,8 +39,10 @@ On top of that there is a **catalogue**: [`catalog/forever.json`](catalog/foreve
 - Tells you when an addon is missing a required dependency, with a one-click install if the catalogue knows it.
 - Pin an addon to hold it at its current version. Ignore one to hide it.
 - Optional pre-release toggle for authors who only ship Forever builds as betas.
-- Export your addon list to a small file, import it on another PC or send it to a friend.
-- Refuses any zip containing a known executable or script type, or a file that starts like a Windows or macOS program or a script. Addons are Lua, XML and media, and AddonForge never runs anything from a zip.
+- Export your addon list to a small file, or copy it as a **share code**: one line to paste into a chat. Pasting it into AddonForge shows what's on it and installs what's missing once you say so. The list lives inside the code, so nothing is sent anywhere. Names and sources only.
+- **Patch-day check**: when Blizzard patches Forever, it tells you which of your addons haven't been updated for the new patch yet.
+- Backs up your `WTF` folder (settings and saved variables) before updating addons, keeping the last five automatic backups. AddonForge only ever reads WTF.
+- Refuses any zip containing a program: a known executable type (exe, dll and the like), an app bundle, a symlink, or any file that starts like a Windows or macOS program, whatever its name. Scripts and shortcuts the game never loads (an author's `.py` or `.js` build helper, a `.bat`, a `.url`) are left out of the install and named in the message, so the addon still installs and nothing runnable reaches your AddOns folder. Addons are Lua, XML and media, and AddonForge never runs anything from a zip.
 - "Copy diagnostics" in Settings builds a report (version, install folder, addon list, recent log lines) and copies it, without sending anything.
 - Keeps a small local log next to its settings file, never uploaded.
 

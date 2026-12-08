@@ -64,9 +64,30 @@ assert.doesNotMatch(element('installed-list').innerHTML, /c-ver|Installed versio
 run(`packages[0].notice = 'Beta workaround <b>'; renderInstalled();`);
 assert.match(element('installed-list').innerHTML, /note warn">Beta workaround &lt;b&gt;/);
 run(`delete packages[0].notice; renderInstalled();`);
+// An installed addon whose files are for another edition says so on its row.
+run(`packages[0].wrong_edition = 'Retail 12.0.7'; renderInstalled();`);
+assert.match(element('installed-list').innerHTML, /These files are for Retail 12\.0\.7, so the game won't load them/);
+assert.equal(run(`needsAttention(packages[0])`), true);
+run(`delete packages[0].wrong_edition; renderInstalled();`);
+// The check toast never calls link-only addons a failure.
+const summary = (rows) => run(`checkSummary(${JSON.stringify(rows)})`);
+assert.equal(summary([{ status: 'ok' }, { status: 'curse-only' }, { status: 'no-source' }]), 'Everything AddonForge can update is up to date.');
+assert.equal(summary([{ status: 'update' }, { status: 'update' }, { status: 'curse-update' }]), '2 updates available, 1 update on CurseForge.');
+assert.equal(summary([{ status: 'ok' }, { status: 'error' }, { status: 'update', pinned: true }]), "Everything AddonForge can update is up to date. 1 addon couldn't be checked, see Needs attention.");
+assert.equal(summary([{ status: 'error', ignored: true }, { status: 'update' }]), '1 update available.');
 assert.doesNotMatch(element('installed-list').innerHTML, /Gamma/);
 assert.equal(run(`activeFilter = 'updates'; visiblePackages().length`), 2);
 assert.equal(run(`activeFilter = 'attention'; visiblePackages()[0].key`), 'b');
+// Patch-day check: nothing shown until the game is on a newer patch than an addon lists.
+run(`settings = { client_interface: 16001 }; packages.forEach((p) => { p.forever_interface = 16001; }); activeFilter = 'all'; renderInstalled();`);
+assert.equal(element('view-patch').hidden, true);
+assert.equal(element('patch-note').textContent, '');
+run(`settings = { client_interface: 16002 }; packages[0].forever_interface = 16002; renderInstalled();`);
+assert.equal(element('view-patch').hidden, false);
+assert.match(element('patch-note').innerHTML, /Patch 1\.60\.2: \d+ of your \d+ Forever addons/);
+assert.match(element('installed-list').innerHTML, /Not updated for 1\.60\.2 yet \(made for 1\.60\.1\)/);
+assert.equal(run(`activeFilter = 'patch'; visiblePackages().some((p) => p.forever_interface === 16002)`), false);
+run(`settings = null; packages.forEach((p) => { delete p.forever_interface; }); activeFilter = 'all'; renderInstalled();`);
 element('installed-filter').value = 'Ada';
 assert.equal(run(`activeFilter = 'all'; visiblePackages().length`), 1);
 element('installed-filter').value = 'unmatched';
@@ -189,6 +210,33 @@ run('curse.loaded = curse.total; renderCurseRows()');
 assert.equal(element('curse-status').textContent, 'Category order applies to shown results');
 run(`settings = null; curse.rows = []; curse.total = 0; curse.loaded = 0;`);
 element('browse-sort').value = 'name';
+// "Most downloaded" is one ranking: catalogue rows (bigger of GitHub and
+// CurseForge counts) interleave with CurseForge rows, and a catalogue row that
+// would rank past the last CurseForge row loaded waits for the next page.
+run(`settings = { has_curse: true };
+catalog = [
+  { id:'gh', name:'GhBig', github:'a/b', downloads:2000000, stat_source:'github' },
+  { id:'cfcat', name:'CfCat', curse:5, desc:'' },
+  { id:'small', name:'Small', github:'c/d', downloads:100, stat_source:'github' },
+];
+curseCounts = { cfcat: 900000, gh: 10 };
+const row = (id, name, downloads) => ({ id, name, downloads, summary:'', url:'u', category:'', installable:true, installed:false, isCurseRow:true });
+curse.rows = [row(1, 'CfHuge', 5000000), row(2, 'CfMid', 500000)]; curse.total = 100; curse.loaded = 50; curse.loading = false;
+document.getElementById('browse-filter').value = ''; document.getElementById('browse-cat').value = '';`);
+element('browse-sort').value = 'downloads';
+run('renderCurseRows()');
+const ranked = (html) => ['CfHuge', 'GhBig', 'CfCat', 'CfMid', 'Small'].filter((n) => html.includes(`>${n}<`));
+assert.deepEqual(ranked(element('browse-list').innerHTML), ['CfHuge', 'GhBig', 'CfCat', 'CfMid'], 'one ranking, Small waits for more pages');
+assert.equal(element('curse-list').innerHTML, '', 'CurseForge rows are drawn in the main list');
+assert.match(element('browse-list').innerHTML, /900,000 downloads, all time, counted on CurseForge/);
+assert.match(element('browse-list').innerHTML, /2,000,000 downloads, all time, counted on GitHub/, 'the bigger count wins');
+run('curse.loaded = curse.total; renderCurseRows()');
+assert.deepEqual(ranked(element('browse-list').innerHTML), ['CfHuge', 'GhBig', 'CfCat', 'CfMid', 'Small'], 'everything once all pages are in');
+element('browse-sort').value = 'name';
+run('renderCurseRows(); renderBrowseList()');
+assert.match(element('curse-list').innerHTML, /CfHuge/, 'other sorts keep the two lists');
+assert.doesNotMatch(element('browse-list').innerHTML, /CfHuge/);
+run(`settings = null; curse.rows = []; curse.total = 0; curse.loaded = 0; curseCounts = {}; catalog = [];`);
 // Source picker: one source is a link, several become a select; Wago ids and locked CurseForge ids never count.
 run(`settings = { has_curse: true };
 catalog = [
@@ -543,6 +591,23 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   await run('checkSelf(true)');
   assert.match(element('toast').textContent, /up to date/);
 
+  // Helper scripts left out of an install are named in the toast.
+  assert.equal(run(`leftOut(['Skillet/tools/locale.py'])`), ". Left out locale.py: it's a script WoW never loads");
+  assert.equal(run(`leftOut(['a.py', 'b.sh'])`), '. Left out 2 scripts WoW never loads');
+  assert.equal(run(`leftOut(undefined)`), '');
+
+  // A rescan after an install keeps the last check for unchanged addons, says
+  // "Not checked" for a changed one and takes an install's own resolved answer.
+  const merged = JSON.parse(run(`JSON.stringify(mergeStatus(
+    [{key:'a',installed_version:'1',status:'unknown'},{key:'b',installed_version:'3',status:'unknown'},{key:'c',installed_version:'5',status:'unknown'}],
+    [{key:'a',installed_version:'1',remote_version:'2',status:'update',update_available:true},{key:'b',installed_version:'2',remote_version:'3',status:'update'}],
+    [{key:'c',installed_version:'5',remote_version:'5',status:'ok'}]))`));
+  assert.equal(merged[0].status, 'update');
+  assert.equal(merged[0].remote_version, '2');
+  assert.equal(merged[1].status, 'unknown');
+  assert.equal(merged[2].status, 'ok');
+
+
   // Settings swap the "check now" link for a plain statement when there is no channel.
   const shown = {};
   for (const id of ['btn-selfcheck', 'selfupdate-off']) element(id).classList = { add() {}, remove() {}, toggle: (cls, on) => { if (cls === 'hidden') shown[id] = !on; } };
@@ -589,7 +654,8 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
     await promise;
     return seen;
   }
-  const zipAnswer = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
+  const zipAnswer = (command, args) => command === 'preview_zip'
+    ? Promise.resolve(preview(args.path, { folders: [{ name: args.path.split(/[\\/]/).pop().replace(/\.zip$/i, ''), replaces: null, replaces_unmanaged: false }] }))
     : command === 'install_zip' ? Promise.resolve({ ...zipRow, key: 'k:' + args.path, name: args.path.split(/[\\/]/).pop().replace(/\.zip$/i, '') })
     : Promise.resolve([]);
   invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
@@ -673,6 +739,35 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   await answering(run(`installZips(['D:/zips/Swap.zip'])`));
   assert.match(element('toast').textContent, /Not installed: Swap\.zip: Swap\.zip changed after its preview/);
 
+  // A Retail-only folder is named with what it was made for, and "Install anyway" is the consent.
+  invokeReply = (command, args) => command === 'preview_zip'
+    ? Promise.resolve(preview(args.path, { name: 'Leatrix Plus', version: '12.1.20', game: 'WoW: Forever 1.60.1',
+        folders: [{ name: 'Leatrix_Plus', replaces: null, replaces_unmanaged: false }],
+        wrong_edition: [{ folder: 'Leatrix_Plus', made_for: ['Retail 12.1.5', 'Retail 12.1.7'] }] }))
+    : Promise.resolve([]);
+  installsBefore = zipCalls().length;
+  seen = await answering(run(`installZips(['D:/zips/Leatrix_Plus-12.1.20.zip'])`), false);
+  assert.match(seen[0].html, /This isn't for WoW: Forever 1\.60\.1/);
+  assert.match(seen[0].html, /Leatrix_Plus<\/b>: made for Retail 12\.1\.5, Retail 12\.1\.7/);
+  assert.match(seen[0].html, /file marked Forever/);
+  assert.equal(seen[0].yes, 'Install anyway');
+  assert.equal(zipCalls().length, installsBefore, 'declined: nothing installed');
+  // Helper scripts the install leaves out are named in the question.
+  invokeReply = (command, args) => command === 'preview_zip'
+    ? Promise.resolve(preview(args.path, { skipped: ['Skillet/tools/locale.py'] }))
+    : Promise.resolve([]);
+  seen = await answering(run(`installZips(['D:/zips/Skillet.zip'])`), false);
+  assert.match(seen[0].html, /Left out: Skillet\/tools\/locale\.py\. It's a script WoW never loads/);
+  assert.equal(seen[0].yes, 'Install');
+  // Two zips carrying the same folder are refused before anything is asked or installed.
+  invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path)) : Promise.resolve([]);
+  installsBefore = zipCalls().length;
+  seen = await answering(run(`installZips(['D:/zips/a.zip', 'D:/zips/b.zip'])`));
+  assert.equal(seen.length, 0, 'nothing to ask');
+  assert.equal(zipCalls().length, installsBefore);
+  assert.match(element('toast').textContent, /a\.zip and b\.zip both contain NetherSuite/);
+  assert.equal(run('busy'), false);
+
   // Dragging files over the window: the overlay shows only when a zip is among them.
   let dropShown = null;
   element('drop-zone').classList = { add() {}, remove() {}, toggle: (cls, on) => { if (cls === 'hidden') dropShown = !on; } };
@@ -683,13 +778,16 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   assert.equal(dropShown, true);
   tauriListeners['tauri://drag-leave']({ payload: null });
   assert.equal(dropShown, false);
-  // A drop previews and installs the zips, one after another, and leaves everything else alone.
+  // A drop previews every zip, asks once, installs them in turn, and leaves everything else alone.
   invokeReply = zipAnswer;
   const dropStart = zipCalls().length;
   dropShown = true;
   seen = await answering(tauriListeners['tauri://drag-drop']({ payload: { paths: ['C:/x/notes.txt', 'C:/x/Pack.ZIP', 'C:/x/Other.zip'], position: { x: 1, y: 1 } } }));
   assert.equal(dropShown, false);
-  assert.equal(seen.length, 2, 'one question per zip');
+  assert.equal(seen.length, 1, 'one question for all the zips');
+  assert.match(seen[0].html, /Install these 2 zip files\?/);
+  assert.match(seen[0].html, /from Pack\.ZIP[\s\S]*from Other\.zip/);
+  assert.equal(seen[0].yes, 'Install 2 zips');
   assert.deepEqual(zipCalls().slice(dropStart).map((a) => a.path), ['C:/x/Pack.ZIP', 'C:/x/Other.zip']);
   assert.match(element('toast').textContent, /^Installed 2 addons from zip files\. AddonForge won't update them\. 1 file was not a \.zip and left alone/);
   assert.doesNotMatch(element('toast').className, /bad/);
@@ -797,7 +895,7 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   invokeReply = (command) => Promise.resolve(command === 'check_updates'
     ? [{ key: 'u', name: 'U', folders: ['U'], source: true, status: 'update', supports_forever: true, missing_deps: [] }] : []);
   await run('autoCheck()');
-  assert.equal(element('toast').textContent, '1 update available');
+  assert.equal(element('toast').textContent, '1 update available.');
   // A check that fails is tried again later: a background check must not stop
   // for the rest of the session because one attempt failed.
   run(`settings.check_every_hours = 6; settings.last_update_check = ${nowSecs() - 7 * hour}; clearTimeout(autoCheckTimer); autoCheckTimer = null;`);

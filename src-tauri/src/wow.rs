@@ -50,6 +50,82 @@ fn read_flavor_info(product_dir: &Path) -> Option<String> {
     text.lines().nth(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// The game client's own version for this product folder, read from the
+/// launcher's `.build.info` one level up: `("1.60.1", 16001)`. The interface
+/// number is major*10000 + minor*100 + patch, the same number addons put in
+/// `## Interface:`. None when the file or the product's row is missing.
+/// `ADDONFORGE_CLIENT_INTERFACE=16002` pretends a patch landed (testing).
+pub fn client_interface(product_dir: &Path) -> Option<(String, u32)> {
+    if let Some(n) = std::env::var("ADDONFORGE_CLIENT_INTERFACE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        return Some((format!("{}.{}.{}", n / 10000, (n / 100) % 100, n % 100), n));
+    }
+    let product = read_flavor_info(product_dir)?;
+    let text = fs::read_to_string(product_dir.parent()?.join(".build.info")).ok()?;
+    parse_build_info(&text, &product)
+}
+
+/// "1.60.1" from 16001, "12.1.5" from 120105.
+pub fn interface_version(n: u32) -> String {
+    format!("{}.{}.{}", n / 10000, (n / 100) % 100, n % 100)
+}
+
+/// Which game an `## Interface:` number belongs to, in words people know.
+pub fn edition_name(n: u32) -> &'static str {
+    match n {
+        16000..=16999 => "Forever",
+        10000..=19999 => "Classic Era",
+        20000..=29999 => "Burning Crusade Classic",
+        30000..=39999 => "Wrath Classic",
+        40000..=49999 => "Cataclysm Classic",
+        50000..=59999 => "Mists Classic",
+        n if n >= 60000 => "Retail",
+        _ => "an unknown version",
+    }
+}
+
+/// Does this addon folder say it runs on the selected game? `Some(false)` only
+/// when its TOCs list interface numbers and none of them is for this game;
+/// `None` when it can't tell (no numbers, or the game's own number unknown).
+/// Forever: a Forever-range number or a `_Forever`/`_Camelot` TOC. Other
+/// games: a number with the same major.minor as the client's.
+pub fn fits_game(af: &AddonFolder, flavor: &str, client: Option<u32>) -> Option<bool> {
+    if af.supports_forever() && flavor == "forever" {
+        return Some(true);
+    }
+    if af.interfaces.is_empty() {
+        return None;
+    }
+    if flavor == "forever" {
+        return Some(false);
+    }
+    let c = client?;
+    Some(af.interfaces.iter().any(|n| n / 100 == c / 100))
+}
+
+fn parse_build_info(text: &str, product: &str) -> Option<(String, u32)> {
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next()?.split('|').map(|h| h.split('!').next().unwrap_or("")).collect();
+    let col = |name: &str| header.iter().position(|h| h.eq_ignore_ascii_case(name));
+    let (pc, vc) = (col("Product")?, col("Version")?);
+    let ac = col("Active");
+    for line in lines {
+        let cells: Vec<&str> = line.split('|').collect();
+        if cells.get(pc).map(|p| p.trim()) != Some(product) {
+            continue;
+        }
+        if ac.and_then(|a| cells.get(a)).map(|a| a.trim()) == Some("0") {
+            continue;
+        }
+        let version = cells.get(vc)?.trim();
+        let nums: Vec<u32> = version.split('.').take(3).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+        if nums.len() != 3 || nums[1] > 99 || nums[2] > 99 {
+            return None;
+        }
+        return Some((nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join("."), nums[0] * 10000 + nums[1] * 100 + nums[2]));
+    }
+    None
+}
+
 /// True when ForeverSVFix (a beta SavedVariables workaround tool) is set up
 /// on this install: it keeps `WTF\ForeverSVFix\` and puts a `ForeverSVFixData`
 /// link inside each addon it patched. Updating an addon replaces its folder,
@@ -315,32 +391,11 @@ fn parse_toc(path: &Path, into: &mut AddonFolder) -> bool {
 }
 
 /// Scan `<install>\Interface\AddOns` and parse each folder's TOC.
-pub fn scan_addons(install: &Path) -> Vec<AddonFolder> {
-    let addons = install.join("Interface").join("AddOns");
-    let Ok(rd) = fs::read_dir(&addons) else { return Vec::new() };
-    let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || name.starts_with("Blizzard_") {
-            continue;
-        }
-        if let Some(af) = read_folder(&p, &name) {
-            out.push(af);
-        }
-    }
-    out.sort_by_key(|a| a.folder.to_ascii_lowercase());
-    out
-}
-
-/// Read one addon folder's TOCs as WoW would once the folder is called `name`
-/// (an extracted archive folder can still have another name). `None` when it
-/// has no TOC, so is not an addon folder.
-pub fn read_folder(p: &Path, name: &str) -> Option<AddonFolder> {
-    let mut af = AddonFolder { folder: name.to_string(), ..Default::default() };
+/// Read one addon folder's TOCs (Forever-suffix TOC first, then the plain one,
+/// then any *.toc). None when the folder holds no TOC at all.
+pub fn read_addon_dir(p: &Path, name: &str) -> Option<AddonFolder> {
+    let name = name.to_string();
+    let mut af = AddonFolder { folder: name.clone(), ..Default::default() };
     // Forever-specific TOC first so its Interface/Version win.
     for suf in FOREVER_TOC_SUFFIXES {
         let candidate = p.join(format!("{name}{suf}.toc"));
@@ -373,15 +428,71 @@ pub fn read_folder(p: &Path, name: &str) -> Option<AddonFolder> {
         return None; // not an addon folder
     }
     if af.title.is_empty() {
-        af.title = name.to_string();
+        af.title = name.clone();
     }
     af.forever_interface = af.interfaces.iter().any(|n| FOREVER_INTERFACE_RANGE.contains(n));
     Some(af)
 }
 
+pub fn scan_addons(install: &Path) -> Vec<AddonFolder> {
+    let addons = install.join("Interface").join("AddOns");
+    let Ok(rd) = fs::read_dir(&addons) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.starts_with("Blizzard_") {
+            continue;
+        }
+        if let Some(af) = read_addon_dir(&p, &name) {
+            out.push(af);
+        }
+    }
+    out.sort_by_key(|a| a.folder.to_ascii_lowercase());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retail_only_folders_do_not_fit_forever() {
+        let f = |ifaces: &[u32], forever_toc: bool| AddonFolder {
+            interfaces: ifaces.to_vec(),
+            forever_toc,
+            forever_interface: ifaces.iter().any(|n| FOREVER_INTERFACE_RANGE.contains(n)),
+            ..Default::default()
+        };
+        // Leatrix Plus 12.1.20 (the Retail main file): Incompatible in Forever.
+        assert_eq!(fits_game(&f(&[120105, 120107], false), "forever", Some(16001)), Some(false));
+        assert_eq!(fits_game(&f(&[16001], false), "forever", Some(16001)), Some(true));
+        assert_eq!(fits_game(&f(&[11509, 16001, 120107], false), "forever", None), Some(true));
+        assert_eq!(fits_game(&f(&[120107], true), "forever", Some(16001)), Some(true));
+        assert_eq!(fits_game(&f(&[], false), "forever", Some(16001)), None);
+        assert_eq!(fits_game(&f(&[11509], false), "classic", Some(11509)), Some(true));
+        assert_eq!(fits_game(&f(&[120107], false), "classic", Some(11509)), Some(false));
+        assert_eq!(fits_game(&f(&[120107], false), "classic", None), None);
+        assert_eq!(edition_name(120107), "Retail");
+        assert_eq!(edition_name(11509), "Classic Era");
+        assert_eq!(interface_version(120105), "12.1.5");
+    }
+
+    #[test]
+    fn reads_the_client_interface_from_build_info() {
+        let text = "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|Version!STRING:0|Product!STRING:0\n\
+                    eu|1|abc|12.1.5.70961|wow\n\
+                    eu|1|def|1.15.9.70576|wow_classic_era\n\
+                    eu|1|123|1.60.1.71139|wowf\n";
+        assert_eq!(parse_build_info(text, "wowf"), Some(("1.60.1".into(), 16001)));
+        assert_eq!(parse_build_info(text, "wow_classic_era"), Some(("1.15.9".into(), 11509)));
+        assert_eq!(parse_build_info(text, "wow_classic_beta"), None);
+        assert_eq!(parse_build_info("garbage", "wowf"), None);
+        assert_eq!(parse_build_info("Product!STRING:0|Version!STRING:0\nwowf|1.x.1\n", "wowf"), None);
+    }
 
     #[test]
     fn scans_group_with_required_dependencies_and_prefers_forever_metadata() {

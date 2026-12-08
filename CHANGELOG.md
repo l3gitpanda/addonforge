@@ -5,7 +5,7 @@ Changes made in this build, newest first.
 ## Unreleased
 
 Based on AddonForge v0.4.0 (build 31 source, commit `7bdd46b`), with
-upstream's later changes merged through `73fdbd5` (13 November 2026).
+upstream's later changes merged through `9b59c50` (7 December 2026).
 
 ### Added
 
@@ -25,6 +25,43 @@ upstream's later changes merged through `73fdbd5` (13 November 2026).
   interval has passed, and speaks up only when it finds an update.
 - **Byte counts in the network activity list**: each request shows how much
   was actually read from it, and each kind of request a running total.
+
+- **From upstream (through `9b59c50`):**
+  - **Patch-day check**: after a Forever patch, the addons whose Forever TOC
+    is older than the game client are listed ("Not updated for this patch").
+    Read from the launcher's `.build.info` on disk; nothing is asked online.
+  - **WTF backup before updating** (Settings, on by default): one backup per
+    round of updates, the newest five automatic backups kept.
+  - **Share codes**: Copy share code puts the addon list on one line
+    (`AF1:` + compressed JSON); pasting one shows the same plan as importing
+    a file. Upstream turns it into a link to its website; the fork has no
+    website, so it shares the code alone (a link from upstream's page still
+    pastes fine). Nothing is sent anywhere.
+  - **Helper scripts are left out instead of refusing the addon**: a `.py`,
+    `.js`, `.bat` or similar the game never loads is dropped from the
+    install and named in the message. Programs are still refused.
+  - **CurseForge changelogs in the details window**, through the network
+    gate as CurseForge.
+  - **"Most downloaded" ranks catalogue and CurseForge rows as one list**;
+    the catalogue's CurseForge counts come from one batched request, not
+    made offline or with CurseForge off.
+  - **Link-only CurseForge rows open the exact Forever file**, never the
+    project's main Download button (which serves Retail); when the exact
+    file isn't known, the row says which file to pick.
+  - **Installed addons made for another edition are flagged**, update-check
+    results survive a rescan after an install, plugins with their own Wago
+    ids join their parent, a repo the author deleted is no longer asked
+    about, and the catalogue gains its upstream entries and fixes.
+  - **Zip install, the best of both.** The fork's install stays (a package
+    record, takeover by a real source, folder owners, the hash lock) and
+    gains upstream's preview ideas: every chosen or dropped zip is previewed
+    first and **one question covers them all**; two zips carrying the same
+    folder are refused before anything is asked; a folder made for another
+    edition is **named with what it was made for** ("made for Retail
+    12.1.7"); and helper scripts the install leaves out are listed.
+  - Not taken: upstream's website and share page, winget packaging, code
+    signing under the original publisher, the weekly catalogue check that
+    opens issues upstream, the self-update banner and "Report a problem".
 
 - **From upstream: addons installed by the CurseForge app are recognised.**
   A folder with no catalogue entry, no id in its TOC and no source is matched

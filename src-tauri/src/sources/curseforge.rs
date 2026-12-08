@@ -122,6 +122,9 @@ pub struct ModInfo {
     pub id: u64,
     #[serde(default)]
     pub name: String,
+    /// URL name, e.g. `leatrix-plus` (curseforge.com/wow/addons/<slug>).
+    #[serde(default)]
+    pub slug: String,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
@@ -745,6 +748,84 @@ pub fn latest_listing(m: &ModInfo, prerelease: bool) -> Option<Listing> {
     None
 }
 
+/// Where to send someone who has to download an addon themselves (link-only
+/// rows). Never the bare project page: on a project with several editions its
+/// big Download button serves the Main File, which is usually the Retail
+/// build, and that is how Retail Leatrix ended up in a Forever install
+/// (2026-11-30). `exact` = the URL downloads the newest Forever file itself;
+/// otherwise it is the project's file list and the user has to pick the
+/// Forever file.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct GetLink {
+    pub url: String,
+    pub exact: bool,
+}
+
+/// The project's URL name: `slug`, else the last part of its website link.
+/// Only [a-z0-9-], so nothing odd can end up in the URL.
+fn slug_of(m: &ModInfo) -> Option<String> {
+    let from_site = m
+        .links
+        .website_url
+        .split("/wow/addons/")
+        .nth(1)
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""));
+    [Some(m.slug.as_str()), from_site]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .find(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+}
+
+/// The newest Forever file id of the preferred kind (stable first unless the
+/// user takes pre-releases), from the files and the file index together.
+/// File ids only grow, so the highest id is the newest upload.
+fn forever_file_id(m: &ModInfo, prerelease: bool) -> Option<u64> {
+    for kind in release_order(prerelease) {
+        let from_files = m.latest_files.iter().filter(|f| f.release_type == kind && is_forever(f)).map(|f| f.id);
+        let from_index = m
+            .latest_files_indexes
+            .iter()
+            .filter(|i| i.release_type == kind && i.game_version_type_id == Some(FOREVER_TYPE))
+            .map(|i| i.file_id);
+        if let Some(id) = from_files.chain(from_index).filter(|id| *id > 0).max() {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// The link for a row AddonForge can't download itself. Reads the mod we
+/// already hold (the update check's batch or a search page): no request.
+pub fn get_link(m: &ModInfo, prerelease: bool) -> Option<GetLink> {
+    let slug = slug_of(m)?;
+    Some(match forever_file_id(m, prerelease) {
+        Some(file) => GetLink { url: format!("https://www.curseforge.com/wow/addons/{slug}/download/{file}"), exact: true },
+        None => GetLink { url: format!("https://www.curseforge.com/wow/addons/{slug}/files/all"), exact: false },
+    })
+}
+
+/// The best link without the mod's API record (CurseForge off in this build,
+/// or not fetched yet): the file list when a curseforge.com/wow/addons/<slug>
+/// address is known, else the project page. Never `exact`.
+pub fn fallback_link(id: u64, website: Option<&str>) -> GetLink {
+    let probe = ModInfo { links: Links { website_url: website.unwrap_or_default().to_string() }, ..Default::default() };
+    match slug_of(&probe) {
+        Some(slug) => GetLink { url: format!("https://www.curseforge.com/wow/addons/{slug}/files/all"), exact: false },
+        None => GetLink { url: project_url(id), exact: false },
+    }
+}
+
+/// `get_link` from the in-memory cache when the mod is there, else `fallback_link`.
+pub fn link_for(id: u64, website: Option<&str>, prerelease: bool) -> GetLink {
+    cached(id)
+        .and_then(|m| get_link(&m, prerelease))
+        .unwrap_or_else(|| fallback_link(id, website))
+}
+
+/// Said under a row whose link can't pick the file itself.
+pub const PICK_FOREVER: &str = "On CurseForge, pick the file marked Forever, not the main Download button.";
+
 /// The mod as last fetched, while it is still in the in-memory cache. Used by
 /// link-only rows, which read the update-check batch instead of asking again.
 pub fn cached_info(id: u64) -> Option<ModInfo> {
@@ -760,6 +841,132 @@ pub async fn file(net: &crate::net::Net, mod_id: u64, file_id: u64) -> anyhow::R
     }
     let f: Data<FileInfo> = crate::net::json(resp.error_for_status()?).await?;
     Ok(f.data)
+}
+
+/// What the details window shows for a CurseForge addon: its summary and the
+/// changelog of its newest Forever file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Changelog {
+    pub summary: String,
+    /// The file's changelog as HTML, as CurseForge returns it.
+    pub html: String,
+    pub version: String,
+}
+
+/// Keyed by project and release preference: the two can pick different files.
+type ChangelogCache = Mutex<HashMap<(u64, bool), (Instant, Changelog)>>;
+
+fn changelogs() -> &'static ChangelogCache {
+    static C: OnceLock<ChangelogCache> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The newest Forever file's changelog. One request when the mod is already in
+/// the in-memory cache (it is after an update check or a search), two when it
+/// isn't. Kept in memory for the same few minutes as everything else from
+/// CurseForge and never written to disk. Works for opted-out authors too: it
+/// reads what they published, it never builds a download.
+pub async fn changelog(net: &crate::net::Net, id: u64, prerelease: bool) -> anyhow::Result<Option<Changelog>> {
+    if let Some(c) = changelogs().lock().ok().and_then(|m| m.get(&(id, prerelease)).filter(|(t, _)| t.elapsed() < CACHE_TTL).map(|(_, c)| c.clone())) {
+        return Ok(Some(c));
+    }
+    let m = fetch(net, id).await?;
+    let Some(file_id) = forever_file_id(&m, prerelease) else {
+        return Ok(None);
+    };
+    let version = file_version(&m, file_id);
+    let resp = request(net, reqwest::Method::GET, format!("{BASE}/mods/{id}/files/{file_id}/changelog"))?
+        .send()
+        .await?;
+    if let Some(e) = api_error(resp.status().as_u16()) {
+        return Err(e);
+    }
+    let body: Data<Option<String>> = crate::net::json(resp.error_for_status()?).await?;
+    let c = Changelog { summary: m.summary.trim().to_string(), html: body.data.unwrap_or_default(), version };
+    if let Ok(mut map) = changelogs().lock() {
+        map.insert((id, prerelease), (Instant::now(), c.clone()));
+    }
+    Ok(Some(c))
+}
+
+/// The name of file `file_id`, when the mod's record carries that file. The
+/// newest Forever file can be known only by its id (`latestFilesIndexes`);
+/// then there is no name, rather than another release's.
+fn file_version(m: &ModInfo, file_id: u64) -> String {
+    m.latest_files
+        .iter()
+        .find(|f| f.id == file_id)
+        .map(|f| match f.display_name.trim() {
+            "" => f.file_name.trim().trim_end_matches(".zip").to_string(),
+            n => n.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+/// CurseForge changelog HTML as plain lines: block ends become line breaks,
+/// list items become bullets, every other tag is dropped and the common
+/// entities decoded. The caller trims and caps it.
+pub fn changelog_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let Some(len) = rest[start..].find('>') else {
+            rest = "";
+            break;
+        };
+        let tag = rest[start + 1..start + len].trim().to_ascii_lowercase();
+        let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        match name.as_str() {
+            "br" => out.push('\n'),
+            "li" if !tag.starts_with('/') => out.push_str("\n- "),
+            "p" | "div" | "ul" | "ol" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "blockquote" => out.push('\n'),
+            _ => {}
+        }
+        rest = &rest[start + len + 1..];
+    }
+    out.push_str(rest);
+    decode_entities(&out)
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let end = after.find(';').filter(|&e| e > 0 && e <= 10);
+        let decoded = end.and_then(|e| {
+            let ent = &after[..e];
+            let ch = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => ent
+                    .strip_prefix("#x")
+                    .or_else(|| ent.strip_prefix("#X"))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()))
+                    .and_then(char::from_u32),
+            };
+            ch.map(|c| (c, e))
+        });
+        match decoded {
+            Some((c, e)) => {
+                out.push(c);
+                rest = &after[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub async fn resolve(net: &crate::net::Net, id: u64, prerelease: bool) -> anyhow::Result<Remote> {
@@ -796,6 +1003,64 @@ mod tests {
         assert_eq!(folder_match(first, "Bags"), None);
         remember_matches(other, HashMap::new());
         assert_eq!(folder_match(first, "Node"), None, "switching installs forgets the first one");
+    }
+
+    #[test]
+    fn changelog_html_becomes_plain_lines() {
+        let html = "<h3>v1.60.38</h3><ul><li>Fixed <b>bags</b> &amp; banks</li><li>Tooltip&nbsp;shows &lt;name&gt;</li></ul><p>Thanks&#33; &#x263A;</p>a<br>b <script>x</script>&bogus; & done";
+        let text = changelog_text(html);
+        assert!(text.contains("v1.60.38\n"));
+        assert!(text.contains("- Fixed bags & banks"));
+        assert!(text.contains("- Tooltip shows <name>"));
+        assert!(text.contains("Thanks! \u{263A}"));
+        assert!(text.contains("a\nb"));
+        assert!(text.contains("&bogus; & done"));
+        // An unclosed tag just ends the text instead of looping or panicking.
+        assert_eq!(changelog_text("ok <b"), "ok ");
+        assert_eq!(changelog_text("caf\u{e9} &#233;"), "caf\u{e9} \u{e9}");
+    }
+
+    #[test]
+    fn link_only_rows_open_the_exact_forever_file_never_the_main_file() {
+        // Leatrix Plus on 2026-11-30: Main File 12.1.20 is Retail; the Forever
+        // build 1.60.38-forever is file 9820759. Downloads are opted out.
+        let m = ModInfo {
+            id: 5,
+            slug: "leatrix-plus".into(),
+            allow_mod_distribution: Some(false),
+            latest_files: vec![
+                file(9800001, "12.1.20", 1, &[517], None, "2026-11-26"),
+                file(9700000, "1.60.30-forever", 1, &[FOREVER_TYPE], None, "2026-11-01"),
+            ],
+            latest_files_indexes: vec![
+                FileIndex { file_id: 9800001, release_type: 1, game_version_type_id: Some(517) },
+                FileIndex { file_id: 9820759, release_type: 1, game_version_type_id: Some(FOREVER_TYPE) },
+                FileIndex { file_id: 9830000, release_type: 2, game_version_type_id: Some(FOREVER_TYPE) },
+            ],
+            ..Default::default()
+        };
+        let exact = GetLink { url: "https://www.curseforge.com/wow/addons/leatrix-plus/download/9820759".into(), exact: true };
+        assert_eq!(get_link(&m, false), Some(exact));
+        // Pre-release mode prefers the beta Forever file.
+        assert_eq!(get_link(&m, true).unwrap().url, "https://www.curseforge.com/wow/addons/leatrix-plus/download/9830000");
+        // No Forever file known: the file list, never the project page.
+        let retail_only = ModInfo { latest_files_indexes: vec![], latest_files: vec![m.latest_files[0].clone()], ..m.clone() };
+        assert_eq!(get_link(&retail_only, false),
+            Some(GetLink { url: "https://www.curseforge.com/wow/addons/leatrix-plus/files/all".into(), exact: false }));
+        // Slug from the website link when the field is missing; junk is refused.
+        let from_site = ModInfo {
+            slug: String::new(),
+            links: Links { website_url: "https://www.curseforge.com/wow/addons/leatrix-maps".into() },
+            ..retail_only.clone()
+        };
+        assert!(get_link(&from_site, false).unwrap().url.contains("/leatrix-maps/files/all"));
+        let junk = ModInfo { slug: "../x?y".into(), links: Links::default(), ..retail_only };
+        assert_eq!(get_link(&junk, false), None);
+        // The changelog fetched for file 9820759 is never labelled with file
+        // 9700000's name: that file is only known by its id here.
+        assert_eq!(forever_file_id(&m, false), Some(9820759));
+        assert_eq!(file_version(&m, 9820759), "");
+        assert_eq!(file_version(&m, 9700000), "1.60.30-forever");
     }
 
     #[test]
