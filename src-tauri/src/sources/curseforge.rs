@@ -853,8 +853,11 @@ pub struct Changelog {
     pub version: String,
 }
 
-fn changelogs() -> &'static Mutex<HashMap<u64, (Instant, Changelog)>> {
-    static C: OnceLock<Mutex<HashMap<u64, (Instant, Changelog)>>> = OnceLock::new();
+/// Keyed by project and release preference: the two can pick different files.
+type ChangelogCache = Mutex<HashMap<(u64, bool), (Instant, Changelog)>>;
+
+fn changelogs() -> &'static ChangelogCache {
+    static C: OnceLock<ChangelogCache> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -864,21 +867,14 @@ fn changelogs() -> &'static Mutex<HashMap<u64, (Instant, Changelog)>> {
 /// CurseForge and never written to disk. Works for opted-out authors too: it
 /// reads what they published, it never builds a download.
 pub async fn changelog(net: &crate::net::Net, id: u64, prerelease: bool) -> anyhow::Result<Option<Changelog>> {
-    if let Some(c) = changelogs().lock().ok().and_then(|m| m.get(&id).filter(|(t, _)| t.elapsed() < CACHE_TTL).map(|(_, c)| c.clone())) {
+    if let Some(c) = changelogs().lock().ok().and_then(|m| m.get(&(id, prerelease)).filter(|(t, _)| t.elapsed() < CACHE_TTL).map(|(_, c)| c.clone())) {
         return Ok(Some(c));
     }
     let m = fetch(net, id).await?;
     let Some(file_id) = forever_file_id(&m, prerelease) else {
         return Ok(None);
     };
-    let version = m
-        .latest_files
-        .iter()
-        .find(|f| f.id == file_id)
-        .map(|f| f.display_name.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .or_else(|| latest_listing(&m, prerelease).map(|l| l.version))
-        .unwrap_or_default();
+    let version = file_version(&m, file_id);
     let resp = request(net, reqwest::Method::GET, format!("{BASE}/mods/{id}/files/{file_id}/changelog"))?
         .send()
         .await?;
@@ -888,9 +884,23 @@ pub async fn changelog(net: &crate::net::Net, id: u64, prerelease: bool) -> anyh
     let body: Data<Option<String>> = crate::net::json(resp.error_for_status()?).await?;
     let c = Changelog { summary: m.summary.trim().to_string(), html: body.data.unwrap_or_default(), version };
     if let Ok(mut map) = changelogs().lock() {
-        map.insert(id, (Instant::now(), c.clone()));
+        map.insert((id, prerelease), (Instant::now(), c.clone()));
     }
     Ok(Some(c))
+}
+
+/// The name of file `file_id`, when the mod's record carries that file. The
+/// newest Forever file can be known only by its id (`latestFilesIndexes`);
+/// then there is no name, rather than another release's.
+fn file_version(m: &ModInfo, file_id: u64) -> String {
+    m.latest_files
+        .iter()
+        .find(|f| f.id == file_id)
+        .map(|f| match f.display_name.trim() {
+            "" => f.file_name.trim().trim_end_matches(".zip").to_string(),
+            n => n.to_string(),
+        })
+        .unwrap_or_default()
 }
 
 /// CurseForge changelog HTML as plain lines: block ends become line breaks,
@@ -1046,6 +1056,11 @@ mod tests {
         assert!(get_link(&from_site, false).unwrap().url.contains("/leatrix-maps/files/all"));
         let junk = ModInfo { slug: "../x?y".into(), links: Links::default(), ..retail_only };
         assert_eq!(get_link(&junk, false), None);
+        // The changelog fetched for file 9820759 is never labelled with file
+        // 9700000's name: that file is only known by its id here.
+        assert_eq!(forever_file_id(&m, false), Some(9820759));
+        assert_eq!(file_version(&m, 9820759), "");
+        assert_eq!(file_version(&m, 9700000), "1.60.30-forever");
     }
 
     #[test]
