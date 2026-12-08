@@ -654,7 +654,8 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
     await promise;
     return seen;
   }
-  const zipAnswer = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
+  const zipAnswer = (command, args) => command === 'preview_zip'
+    ? Promise.resolve(preview(args.path, { folders: [{ name: args.path.split(/[\\/]/).pop().replace(/\.zip$/i, ''), replaces: null, replaces_unmanaged: false }] }))
     : command === 'install_zip' ? Promise.resolve({ ...zipRow, key: 'k:' + args.path, name: args.path.split(/[\\/]/).pop().replace(/\.zip$/i, '') })
     : Promise.resolve([]);
   invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
@@ -738,6 +739,35 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   await answering(run(`installZips(['D:/zips/Swap.zip'])`));
   assert.match(element('toast').textContent, /Not installed: Swap\.zip: Swap\.zip changed after its preview/);
 
+  // A Retail-only folder is named with what it was made for, and "Install anyway" is the consent.
+  invokeReply = (command, args) => command === 'preview_zip'
+    ? Promise.resolve(preview(args.path, { name: 'Leatrix Plus', version: '12.1.20', game: 'WoW: Forever 1.60.1',
+        folders: [{ name: 'Leatrix_Plus', replaces: null, replaces_unmanaged: false }],
+        wrong_edition: [{ folder: 'Leatrix_Plus', made_for: ['Retail 12.1.5', 'Retail 12.1.7'] }] }))
+    : Promise.resolve([]);
+  installsBefore = zipCalls().length;
+  seen = await answering(run(`installZips(['D:/zips/Leatrix_Plus-12.1.20.zip'])`), false);
+  assert.match(seen[0].html, /This isn't for WoW: Forever 1\.60\.1/);
+  assert.match(seen[0].html, /Leatrix_Plus<\/b>: made for Retail 12\.1\.5, Retail 12\.1\.7/);
+  assert.match(seen[0].html, /file marked Forever/);
+  assert.equal(seen[0].yes, 'Install anyway');
+  assert.equal(zipCalls().length, installsBefore, 'declined: nothing installed');
+  // Helper scripts the install leaves out are named in the question.
+  invokeReply = (command, args) => command === 'preview_zip'
+    ? Promise.resolve(preview(args.path, { skipped: ['Skillet/tools/locale.py'] }))
+    : Promise.resolve([]);
+  seen = await answering(run(`installZips(['D:/zips/Skillet.zip'])`), false);
+  assert.match(seen[0].html, /Left out: Skillet\/tools\/locale\.py\. It's a script WoW never loads/);
+  assert.equal(seen[0].yes, 'Install');
+  // Two zips carrying the same folder are refused before anything is asked or installed.
+  invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path)) : Promise.resolve([]);
+  installsBefore = zipCalls().length;
+  seen = await answering(run(`installZips(['D:/zips/a.zip', 'D:/zips/b.zip'])`));
+  assert.equal(seen.length, 0, 'nothing to ask');
+  assert.equal(zipCalls().length, installsBefore);
+  assert.match(element('toast').textContent, /a\.zip and b\.zip both contain NetherSuite/);
+  assert.equal(run('busy'), false);
+
   // Dragging files over the window: the overlay shows only when a zip is among them.
   let dropShown = null;
   element('drop-zone').classList = { add() {}, remove() {}, toggle: (cls, on) => { if (cls === 'hidden') dropShown = !on; } };
@@ -748,13 +778,16 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   assert.equal(dropShown, true);
   tauriListeners['tauri://drag-leave']({ payload: null });
   assert.equal(dropShown, false);
-  // A drop previews and installs the zips, one after another, and leaves everything else alone.
+  // A drop previews every zip, asks once, installs them in turn, and leaves everything else alone.
   invokeReply = zipAnswer;
   const dropStart = zipCalls().length;
   dropShown = true;
   seen = await answering(tauriListeners['tauri://drag-drop']({ payload: { paths: ['C:/x/notes.txt', 'C:/x/Pack.ZIP', 'C:/x/Other.zip'], position: { x: 1, y: 1 } } }));
   assert.equal(dropShown, false);
-  assert.equal(seen.length, 2, 'one question per zip');
+  assert.equal(seen.length, 1, 'one question for all the zips');
+  assert.match(seen[0].html, /Install these 2 zip files\?/);
+  assert.match(seen[0].html, /from Pack\.ZIP[\s\S]*from Other\.zip/);
+  assert.equal(seen[0].yes, 'Install 2 zips');
   assert.deepEqual(zipCalls().slice(dropStart).map((a) => a.path), ['C:/x/Pack.ZIP', 'C:/x/Other.zip']);
   assert.match(element('toast').textContent, /^Installed 2 addons from zip files\. AddonForge won't update them\. 1 file was not a \.zip and left alone/);
   assert.doesNotMatch(element('toast').className, /bad/);

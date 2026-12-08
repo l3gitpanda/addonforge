@@ -52,10 +52,16 @@ upstream's later changes merged through `9b59c50` (7 December 2026).
     results survive a rescan after an install, plugins with their own Wago
     ids join their parent, a repo the author deleted is no longer asked
     about, and the catalogue gains its upstream entries and fixes.
-  - Not taken: upstream's own zip install (again; the fork's previews
-    already), its website and share page, winget packaging, code signing
-    under the original publisher, the weekly catalogue check that opens
-    issues upstream, the self-update banner and "Report a problem".
+  - **Zip install, the best of both.** The fork's install stays (a package
+    record, takeover by a real source, folder owners, the hash lock) and
+    gains upstream's preview ideas: every chosen or dropped zip is previewed
+    first and **one question covers them all**; two zips carrying the same
+    folder are refused before anything is asked; a folder made for another
+    edition is **named with what it was made for** ("made for Retail
+    12.1.7"); and helper scripts the install leaves out are listed.
+  - Not taken: upstream's website and share page, winget packaging, code
+    signing under the original publisher, the weekly catalogue check that
+    opens issues upstream, the self-update banner and "Report a problem".
 
 - **From upstream: addons installed by the CurseForge app are recognised.**
   A folder with no catalogue entry, no id in its TOC and no source is matched

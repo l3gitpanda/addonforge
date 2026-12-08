@@ -1310,9 +1310,9 @@ $("btn-gh-install").onclick = () => installGithub(false);
 const isZip = (path) => /\.zip$/i.test(String(path || ""));
 const fileName = (path) => String(path || "").split(/[\\/]/).pop();
 
-/// What installing a zip would do, from `preview_zip`, as the question asked
-/// before anything moves. Every name comes from the zip, so all of it is escaped.
-function zipPreviewHtml(p) {
+/// What installing one zip would do, from `preview_zip`. Every name comes
+/// from the zip, so all of it is escaped. `many`: one of several in a question.
+function zipPlanHtml(p, many = false) {
   const rows = p.folders
     .map((f) => {
       if (!f.replaces) return `<li>Adds <b>${esc(f.name)}</b></li>`;
@@ -1321,27 +1321,53 @@ function zipPreviewHtml(p) {
     })
     .join("");
   const version = p.version ? ` ${esc(p.version)}` : "";
-  const notForever = p.forever ? "" : `<p class="warn">It has no Forever TOC. It may still work, or it may error in game.</p>`;
-  return `<p>Install <b>${esc(p.name)}</b>${version} from <b>${esc(p.file)}</b>?</p><ul class="zip-plan">${rows}</ul>${notForever}<p class="muted">AddonForge won't update it: a newer zip installs the same way.</p>`;
+  const head = many ? `<p><b>${esc(p.name)}</b>${version} <span class="muted">from ${esc(p.file)}</span></p>` : "";
+  return `${head}${editionWarning(p)}<ul class="zip-plan">${rows}</ul>${leftOutNote(p.skipped)}`;
 }
 
-/// One zip: look inside first (the same checks as the install, nothing
-/// changed), say what it would add or replace, and install only that file.
-async function installZipFile(path) {
-  let preview;
-  try {
-    preview = await invoke("preview_zip", { path });
-  } catch (err) {
-    return { error: explainError(err) };
+/// Folders whose TOCs list only other games' versions (a Retail zip for a
+/// Forever install) are named with what they were made for: WoW would list
+/// them as Incompatible. Otherwise a zip with no Forever TOC is still said.
+function editionWarning(p) {
+  const wrong = p.wrong_edition || [];
+  if (wrong.length) {
+    const one = wrong.length === 1;
+    const rows = wrong.map((w) => `<li><b>${esc(w.folder)}</b>: made for ${esc((w.made_for || []).join(", ") || "another game")}</li>`).join("");
+    return `<div class="zip-warning" role="alert"><p><b>${one ? "This isn't" : "These aren't"} for ${esc(p.game || "this game")}.</b> WoW will list ${one ? "it" : "them"} as Incompatible and won't load ${one ? "it" : "them"}.</p><ul>${rows}</ul><p>Get the Forever edition instead. On CurseForge it's the file marked Forever in the Files list, not the main Download button.</p></div>`;
   }
-  const ok = await confirmModal(zipPreviewHtml(preview), preview.forever ? "Install" : "Install anyway");
-  if (!ok) return { skipped: true };
-  try {
-    // The answer to "no Forever TOC" was the question above; the hash holds the install to the previewed file.
-    return { package: await invoke("install_zip", { path, allowNonForever: !preview.forever, sha256: preview.sha256 }) };
-  } catch (err) {
-    return { error: explainError(err) };
+  return p.forever ? "" : `<p class="warn">It has no Forever TOC. It may still work, or it may error in game.</p>`;
+}
+
+/// Helper scripts the install will leave out (WoW never loads them).
+function leftOutNote(skipped) {
+  if (!skipped || !skipped.length) return "";
+  const one = skipped.length === 1;
+  return `<p class="muted">Left out: ${skipped.map(esc).join(", ")}. ${one ? "It's a script" : "They're scripts"} WoW never loads, so AddonForge doesn't install ${one ? "it" : "them"}.</p>`;
+}
+
+const needsAnyway = (p) => !p.forever || (p.wrong_edition || []).length > 0;
+
+/// The one question asked before any zip installs.
+function zipQuestionHtml(previews) {
+  const many = previews.length > 1;
+  const ask = many
+    ? `<p>Install these ${previews.length} zip files?</p>`
+    : `<p>Install <b>${esc(previews[0].name)}</b>${previews[0].version ? " " + esc(previews[0].version) : ""} from <b>${esc(previews[0].file)}</b>?</p>`;
+  const plans = previews.map((p) => zipPlanHtml(p, many)).join("");
+  return `${ask}${plans}<p class="muted">AddonForge won't update ${many ? "them" : "it"}: a newer zip installs the same way.</p>`;
+}
+
+/// Two zips carrying the same folder would overwrite each other.
+function zipClash(previews) {
+  const seen = new Map();
+  for (const p of previews) {
+    for (const f of p.folders) {
+      const k = f.name.toLowerCase();
+      if (seen.has(k) && seen.get(k) !== p) return { folder: f.name, a: seen.get(k).file, b: p.file };
+      seen.set(k, p);
+    }
   }
+  return null;
 }
 
 /// Paths picked in the dialog or dropped on the window; anything but a .zip is left alone.
@@ -1354,10 +1380,35 @@ async function installZips(paths) {
   const failed = [];
   setBusy(true);
   try {
+    // Look inside every zip first (the same checks as the install, nothing
+    // changed), then ask once. A zip whose preview fails is named and left out.
+    const previews = [];
     for (const path of zips) {
-      const r = await installZipFile(path);
-      if (r.package) done.push(r.package);
-      else if (r.error) failed.push(`${fileName(path)}: ${r.error}`);
+      try {
+        previews.push({ path, ...(await invoke("preview_zip", { path })) });
+      } catch (err) {
+        failed.push(`${fileName(path)}: ${explainError(err)}`);
+      }
+    }
+    const clash = zipClash(previews);
+    if (clash) {
+      previews.length = 0;
+      failed.push(`${clash.a} and ${clash.b} both contain ${clash.folder}. Install them one at a time`);
+    }
+    if (previews.length) {
+      const many = previews.length > 1;
+      const label = previews.some(needsAnyway) ? "Install anyway" : many ? `Install ${previews.length} zips` : "Install";
+      if (await confirmModal(zipQuestionHtml(previews), label)) {
+        for (const p of previews) {
+          try {
+            // The answer to any edition warning was the question above; the
+            // hash holds each install to the file that was previewed.
+            done.push(await invoke("install_zip", { path: p.path, allowNonForever: !p.forever, sha256: p.sha256 }));
+          } catch (err) {
+            failed.push(`${p.file}: ${explainError(err)}`);
+          }
+        }
+      }
     }
     if (done.length) {
       // Other rows keep what the last check found; the new ones are as installed.

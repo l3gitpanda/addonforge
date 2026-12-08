@@ -740,15 +740,20 @@ fn found_folders(extract_dir: &Path) -> anyhow::Result<Vec<Found>> {
 /// Look inside a zip the way an install would, and change nothing: the same
 /// extraction limits, safety scan and folder-name checks, in a scratch folder
 /// under `work_root` that is removed afterwards. `look` sees the folders while
-/// they are on disk (to read their TOCs).
-pub fn inspect<T>(zip_path: &Path, work_root: &Path, look: impl FnOnce(&[Found]) -> anyhow::Result<T>) -> anyhow::Result<T> {
+/// they are on disk (to read their TOCs), and the helper scripts the install
+/// would leave out (relative zip paths).
+pub fn inspect<T>(
+    zip_path: &Path,
+    work_root: &Path,
+    look: impl FnOnce(&[Found], &[String]) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let work = work_root.join(format!("inspect-{}", unique()));
     fs::create_dir_all(&work)?;
     let result = (|| {
         let mut archive = zip::ZipArchive::new(fs::File::open(zip_path)?).context("not a valid zip")?;
         extract_limited(&mut archive, &work).context("extract failed")?;
-        safety_scan(&work)?;
-        look(&found_folders(&work)?)
+        let scan = safety_scan(&work)?;
+        look(&found_folders(&work)?, &scan.skipped)
     })();
     let _ = fs::remove_dir_all(&work);
     result

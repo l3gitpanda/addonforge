@@ -1698,6 +1698,47 @@ struct ZipPreview {
     folders: Vec<ZipFolder>,
     /// SHA-256 of the zip as previewed. The install refuses a different file.
     sha256: String,
+    /// The selected game in words ("WoW: Forever 1.60.1"), for the warning below.
+    game: String,
+    /// Folders whose TOCs list only other games' versions: WoW would list them
+    /// as Incompatible. Each with what it was made for ("Retail 12.1.7").
+    wrong_edition: Vec<WrongEdition>,
+    /// Helper scripts the install will leave out (relative zip paths).
+    skipped: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+struct WrongEdition {
+    folder: String,
+    made_for: Vec<String>,
+}
+
+/// The selected game in words, from its flavour and the client's version.
+fn game_words(flavor: &str, client: Option<&(String, u32)>) -> String {
+    match (client, flavor) {
+        (Some((v, _)), "forever") => format!("WoW: Forever {v}"),
+        (None, "forever") => "WoW: Forever".to_string(),
+        (Some((v, _)), _) => format!("this game ({v})"),
+        (None, _) => "this game".to_string(),
+    }
+}
+
+/// The folders that don't fit the selected game, each with the editions its
+/// TOCs name. A folder with no version information is not flagged.
+fn wrong_edition(read: &[AddonFolder], flavor: &str, client: Option<u32>) -> Vec<WrongEdition> {
+    read.iter()
+        .filter(|af| wow::fits_game(af, flavor, client) == Some(false))
+        .map(|af| {
+            let mut made_for: Vec<String> = Vec::new();
+            for n in &af.interfaces {
+                let label = format!("{} {}", wow::edition_name(*n), wow::interface_version(*n));
+                if !made_for.contains(&label) {
+                    made_for.push(label);
+                }
+            }
+            WrongEdition { folder: af.folder.clone(), made_for }
+        })
+        .collect()
 }
 
 /// Describe what is in AddOns under `folder` now, from a scan.
@@ -2330,9 +2371,13 @@ fn preview_zip_file(
     let staged = install::stage_local(src, tmp)?;
     let looked = (|| {
         let sha256 = install::sha256_file(&staged)?;
-        install::inspect(&staged, tmp, |found| {
+        let root = Path::new(install);
+        let flavor = wow::describe_install(root).map(|i| i.flavor).unwrap_or_default();
+        let client = wow::client_interface(root);
+        install::inspect(&staged, tmp, |found, skipped| {
             let read: Vec<AddonFolder> = found.iter().filter_map(|(p, n)| wow::read_addon_dir(p, n)).collect();
             let forever = read.iter().any(|f| f.supports_forever());
+            let wrong = wrong_edition(&read, &flavor, client.as_ref().map(|c| c.1));
             let (protected, key, version) = local_plan(st, cat, install, &read)?;
             let mut folders = Vec::new();
             for (_, name) in found {
@@ -2357,7 +2402,17 @@ fn preview_zip_file(
                 .map(|e| e.name.clone())
                 .or_else(|| read.first().map(|f| f.title.clone()))
                 .unwrap_or_else(|| file.clone());
-            Ok(ZipPreview { file: file.clone(), name, version, forever, folders, sha256: sha256.clone() })
+            Ok(ZipPreview {
+                file: file.clone(),
+                name,
+                version,
+                forever,
+                folders,
+                sha256: sha256.clone(),
+                game: game_words(&flavor, client.as_ref()),
+                wrong_edition: wrong,
+                skipped: skipped.to_vec(),
+            })
         })
     })();
     let _ = std::fs::remove_file(&staged);
@@ -4520,6 +4575,35 @@ mod local_zip_tests {
         let bagger = by_name("Bagger");
         assert!(bagger.replaces.as_deref().unwrap().contains("not installed by AddonForge"), "{bagger:?}");
         assert!(bagger.replaces_unmanaged, "replacing it deletes it, and the preview says so");
+    }
+
+    #[test]
+    fn a_preview_names_folders_made_for_another_edition_and_scripts_left_out() {
+        let s = Scratch::new("preview-edition");
+        let st = AppState::default();
+        let cat = Catalog::default();
+        // The Retail main file from CurseForge's project page, plus a folder
+        // that ships a _Forever TOC beside its Retail one, plus a helper script.
+        let zip = s.zip(
+            "Leatrix_Plus-12.1.20.zip",
+            &[
+                ("Leatrix_Plus/Leatrix_Plus.toc", b"## Interface: 120105, 120107\n## Version: 12.1.20\n"),
+                ("Dual/Dual.toc", b"## Interface: 120107\n"),
+                ("Dual/Dual_Forever.toc", b"## Interface: 16001\n"),
+                ("Dual/tools/locale.py", b"print('x')\n"),
+            ],
+        );
+        let p = preview_zip_file(&zip, &s.staging, &s.install, &st, &cat, &[]).unwrap();
+        assert_eq!(
+            p.wrong_edition,
+            vec![WrongEdition { folder: "Leatrix_Plus".into(), made_for: vec!["Retail 12.1.5".into(), "Retail 12.1.7".into()] }]
+        );
+        assert!(p.forever, "Dual has a Forever TOC, so the zip as a whole is no NOT_FOREVER case");
+        assert!(p.game.starts_with("WoW: Forever"), "{}", p.game);
+        assert_eq!(p.skipped, vec!["Dual/tools/locale.py"]);
+        assert_eq!(s.staged_left(), 0);
+        assert_eq!(game_words("forever", Some(&("1.60.1".into(), 16001))), "WoW: Forever 1.60.1");
+        assert_eq!(game_words("classic_era", None), "this game");
     }
 
     #[test]

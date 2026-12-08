@@ -353,3 +353,8 @@ select:focus-visible { outline:1px solid var(--accent); outline-offset:2px; }
 .zip-plan { margin: 6px 0 10px; padding-left: 18px; }
 .zip-plan li { margin: 3px 0; }
 .modal-card .warn { color: var(--warn); }
+
+/* Zip preview: a folder made for another game (e.g. Retail into Forever). */
+.zip-warning { border: 1px solid var(--warn); border-radius: 6px; padding: 8px 12px; margin-bottom: 10px; color: var(--warn); }
+.zip-warning p { margin: 4px 0; }
+.zip-warning ul { margin: 4px 0 4px 18px; }
