@@ -473,19 +473,72 @@ async function rescan(keepStatus = false) {
   }
 }
 
-/// The check the app runs by itself when it opens. Switched off, or in offline
-/// mode, it asks nothing and says so. True when it ran.
-async function launchCheck() {
+/// How often the automatic check runs (hours; 0 = each time the app opens).
+const checkEvery = () => Number(settings?.check_every_hours) || 0;
+/// When the last check ran, in ms since 1970 (0 = never).
+const lastCheckMs = () => (Number(settings?.last_update_check) || 0) * 1000;
+const HOUR = 3600 * 1000;
+
+/// A time for the "last checked" line: just the time today, else the weekday too.
+function clockText(ms) {
+  const d = new Date(ms);
+  const time = { hour: "2-digit", minute: "2-digit" };
+  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString([], time) : d.toLocaleString([], { weekday: "short", ...time });
+}
+
+/// Is an automatic check due? The same rule as `state::check_due` in the core, which decides.
+function checkDue(now = Date.now()) {
+  const every = checkEvery();
+  const last = lastCheckMs();
+  return every === 0 || last > now || now - last >= every * HOUR;
+}
+
+/// The check the app runs by itself: when it opens and, with an interval set,
+/// again while it stays open. Switched off, offline, or not due yet, it asks
+/// nothing and says so. True when it ran.
+async function autoCheck({ atLaunch = false } = {}) {
   const net = settings?.network;
   if (net?.offline || net?.launch_check === false) {
     $("last-checked").textContent = net.offline ? "Offline mode: not checked" : "Not checked at launch (Settings, Network)";
     return false;
   }
-  await checkUpdates(true);
+  if (!checkDue()) {
+    $("last-checked").textContent = `Checked ${clockText(lastCheckMs())}; next check after ${clockText(lastCheckMs() + checkEvery() * HOUR)}`;
+    scheduleAutoCheck();
+    return false;
+  }
+  // A check that runs while the app stays open speaks up only when it finds something.
+  await checkUpdates(true, { quiet: !atLaunch });
   return true;
 }
+const launchCheck = () => autoCheck({ atLaunch: true });
 
-async function checkUpdates(atLaunch = false) {
+let autoCheckTimer = null;
+/// After a failed check the next try waits this long, not a minute: whatever
+/// went wrong gets time to pass, and a lasting failure is not retried nonstop.
+const RETRY_AFTER_FAILURE = 15 * 60 * 1000;
+
+/// With an interval set, check again once it has passed, while the app stays
+/// open; never sooner than `minWait` from now.
+function scheduleAutoCheck(minWait = 60 * 1000) {
+  clearTimeout(autoCheckTimer);
+  autoCheckTimer = null;
+  const net = settings?.network;
+  if (!checkEvery() || !net || net.offline || net.launch_check === false) return;
+  const wait = Math.max(lastCheckMs() + checkEvery() * HOUR - Date.now(), minWait);
+  autoCheckTimer = setTimeout(runScheduledCheck, Math.min(wait, 2 ** 31 - 1));
+}
+
+async function runScheduledCheck() {
+  // Something else is running (an install, a check by hand): try again in a minute.
+  if (busy) {
+    autoCheckTimer = setTimeout(runScheduledCheck, 60 * 1000);
+    return;
+  }
+  await autoCheck();
+}
+
+async function checkUpdates(automatic = false, { quiet = false } = {}) {
   setBusy(true);
   $("btn-check").innerHTML = '<span class="spinner"></span> Checking…';
   packages.forEach((p) => {
@@ -493,16 +546,26 @@ async function checkUpdates(atLaunch = false) {
   });
   renderInstalled();
   try {
-    // Only a real `true` is the launch check: the core expects a boolean.
-    packages = await invoke("check_updates", { atLaunch: atLaunch === true });
+    // Only a real `true` is an automatic check: the core expects a boolean.
+    packages = await invoke("check_updates", { automatic: automatic === true });
     $("last-checked").textContent = `Checked at ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
     renderInstalled();
     const n = packages.filter((p) => p.status === "update" && !p.ignored && !p.pinned).length;
     const unchecked = packages.filter((p) => !p.ignored && p.status !== "ok" && p.status !== "update").length;
+    if (settings && !settings.network?.offline) {
+      // The core recorded the check; keep this copy in step for the next one.
+      settings.last_update_check = Math.floor(Date.now() / 1000);
+      scheduleAutoCheck();
+    }
     if (settings?.network?.offline) toast("Offline mode is on, so nothing was checked.");
-    else toast(n ? `${n} update${n === 1 ? "" : "s"} available` : unchecked ? `Check complete. ${unchecked} addon${unchecked === 1 ? " could" : "s could"} not be verified.` : "All checked addons are up to date");
+    else if (quiet && !n) {
+      // A background check that found nothing says nothing.
+    } else toast(n ? `${n} update${n === 1 ? "" : "s"} available` : unchecked ? `Check complete. ${unchecked} addon${unchecked === 1 ? " could" : "s could"} not be verified.` : "All checked addons are up to date");
   } catch (err) {
     toast(String(err), true);
+    // The timer that started an automatic check has fired; without a new one,
+    // checks would stop until the app restarts. Try again later.
+    scheduleAutoCheck(RETRY_AFTER_FAILURE);
   } finally {
     $("btn-check").textContent = "Check for updates";
     setBusy(false);
@@ -583,7 +646,7 @@ $("livehint-skip").onclick = async () => {
   try { await invoke("dismiss_live_hint", { path: liveHintPath }); } catch (_) {}
 };
 
-// Through a wrapper: the click event must not reach `atLaunch`.
+// Through a wrapper: the click event must not reach `automatic`.
 $("btn-check").onclick = () => checkUpdates();
 $("btn-rescan").onclick = () => rescan();
 $("btn-update-all").onclick = updateAll;
@@ -1123,15 +1186,36 @@ $("btn-gh-install").onclick = () => installGithub(false);
 const isZip = (path) => /\.zip$/i.test(String(path || ""));
 const fileName = (path) => String(path || "").split(/[\\/]/).pop();
 
-/// One zip. Asks "install anyway?" when it has no Forever TOC, like a download.
-async function installZipFile(path, allowNonForever = false) {
+/// What installing a zip would do, from `preview_zip`, as the question asked
+/// before anything moves. Every name comes from the zip, so all of it is escaped.
+function zipPreviewHtml(p) {
+  const rows = p.folders
+    .map((f) => {
+      if (!f.replaces) return `<li>Adds <b>${esc(f.name)}</b></li>`;
+      const deleted = f.replaces_unmanaged ? " The folder there now is deleted, not moved to the Recycle Bin." : "";
+      return `<li>Replaces <b>${esc(f.name)}</b> <span class="muted">(now: ${esc(f.replaces)}).${deleted}</span></li>`;
+    })
+    .join("");
+  const version = p.version ? ` ${esc(p.version)}` : "";
+  const notForever = p.forever ? "" : `<p class="warn">It has no Forever TOC. It may still work, or it may error in game.</p>`;
+  return `<p>Install <b>${esc(p.name)}</b>${version} from <b>${esc(p.file)}</b>?</p><ul class="zip-plan">${rows}</ul>${notForever}<p class="muted">AddonForge won't update it: a newer zip installs the same way.</p>`;
+}
+
+/// One zip: look inside first (the same checks as the install, nothing
+/// changed), say what it would add or replace, and install only that file.
+async function installZipFile(path) {
+  let preview;
   try {
-    return { package: await invoke("install_zip", { path, allowNonForever }) };
+    preview = await invoke("preview_zip", { path });
   } catch (err) {
-    if (String(err) === "NOT_FOREVER") {
-      const ok = await confirmModal(`<p><b>${esc(fileName(path))}</b> has no Forever TOC.</p><p class="muted">It may still work, or it may error in game. Install it anyway?</p>`, "Install anyway");
-      return ok ? installZipFile(path, true) : { skipped: true };
-    }
+    return { error: explainError(err) };
+  }
+  const ok = await confirmModal(zipPreviewHtml(preview), preview.forever ? "Install" : "Install anyway");
+  if (!ok) return { skipped: true };
+  try {
+    // The answer to "no Forever TOC" was the question above; the hash holds the install to the previewed file.
+    return { package: await invoke("install_zip", { path, allowNonForever: !preview.forever, sha256: preview.sha256 }) };
+  } catch (err) {
     return { error: explainError(err) };
   }
 }
@@ -1176,7 +1260,7 @@ async function installZips(paths) {
   } else if (done.length) parts.push(`Installed ${done.length} addons from zip files. AddonForge won't update them`);
   if (failed.length) parts.push(`Not installed: ${failed.join("; ")}`);
   if (others) parts.push(`${others} file${others === 1 ? " was" : "s were"} not a .zip and left alone`);
-  if (!parts.length) return; // the only zip was declined at "install anyway?"
+  if (!parts.length) return; // every zip was declined at its preview
   const msg = parts.join(". ");
   toast(done.length ? svfixReminder(msg) : msg, failed.length > 0 || (!done.length && others > 0));
 }
@@ -1224,6 +1308,7 @@ async function loadSettings() {
   $("state-file").textContent = settings.state_file;
   $("install-path").value = settings.install_path || "";
   $("pref-prerelease").checked = !!settings.allow_prerelease;
+  $("pref-check-every").value = String(settings.check_every_hours || 0);
   $("pref-autoupdate").checked = !!settings.auto_update;
   $("catalog-info").textContent = settings.catalog_count
     ? `${settings.catalog_count} addons · ${CATALOG_SOURCE[settings.catalog_source] || "built-in copy (GitHub copy unreachable)"}${settings.catalog_updated ? " · " + settings.catalog_updated : ""}`
@@ -1294,6 +1379,8 @@ async function saveNetwork() {
     for (const [id] of NET_SWITCHES) $(id).disabled = false;
     renderNetwork();
   }
+  // Offline mode or the automatic check switched on or off: start or stop the timer.
+  scheduleAutoCheck();
   await loadActivity();
 }
 for (const [id] of NET_SWITCHES) $(id).onchange = saveNetwork;
@@ -1304,19 +1391,29 @@ const PURPOSE_LABEL = {
 };
 const purposeLabel = (p) => PURPOSE_LABEL[p] || p;
 
+/// Bytes for people: "512 B", "3.4 KB", "48 KB", "4.4 MB".
+function formatBytes(n) {
+  if (!n) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
 function renderActivity(snap) {
   const counts = snap?.counts || [];
   const sent = counts.reduce((n, c) => n + c.sent, 0);
   const refused = counts.reduce((n, c) => n + c.refused, 0);
+  const bytes = counts.reduce((n, c) => n + (c.bytes || 0), 0);
   $("net-activity-sum").textContent = counts.length
-    ? `${sent} sent, ${refused} refused: ` + counts.map((c) => `${purposeLabel(c.purpose)} ${c.sent}${c.refused ? ` (${c.refused} refused)` : ""}`).join(" · ")
+    ? `${sent} sent, ${refused} refused, ${formatBytes(bytes)} received: ` +
+      counts.map((c) => `${purposeLabel(c.purpose)} ${c.sent}${c.bytes ? ` (${formatBytes(c.bytes)})` : ""}${c.refused ? `, ${c.refused} refused` : ""}`).join(" · ")
     : "Nothing sent or refused yet.";
   $("net-activity-list").innerHTML = (snap?.entries || [])
     .slice(0, 150)
     .map((e) => {
       const time = new Date(e.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
       const cls = e.outcome === "refused" ? "refused" : e.outcome === "failed" || /^[45]/.test(e.outcome) ? "failed" : "";
-      return `<div class="net-row ${cls}"><span class="t">${esc(time)}</span><span class="p">${esc(purposeLabel(e.purpose))}</span><span class="u" title="${esc(e.host + e.path)}">${esc(e.host)}<span class="muted">${esc(e.path)}</span></span><span class="o">${esc(e.outcome)}${e.detail ? ` <span class="muted">${esc(e.detail)}</span>` : ""}</span></div>`;
+      return `<div class="net-row ${cls}"><span class="t">${esc(time)}</span><span class="p">${esc(purposeLabel(e.purpose))}</span><span class="u" title="${esc(e.host + e.path)}">${esc(e.host)}<span class="muted">${esc(e.path)}</span></span><span class="b">${e.bytes ? esc(formatBytes(e.bytes)) : ""}</span><span class="o">${esc(e.outcome)}${e.detail ? ` <span class="muted">${esc(e.detail)}</span>` : ""}</span></div>`;
     })
     .join("");
 }
@@ -1484,6 +1581,24 @@ async function savePreference(id, field, argument) {
 }
 $("pref-autoupdate").onchange = () => savePreference("pref-autoupdate", "auto_update", "autoUpdate");
 $("pref-prerelease").onchange = () => savePreference("pref-prerelease", "allow_prerelease", "allowPrerelease");
+
+/// How often the automatic check runs. Saved, then the next one is scheduled from it.
+$("pref-check-every").onchange = async () => {
+  const select = $("pref-check-every");
+  const previous = String(checkEvery());
+  const hours = Number(select.value);
+  select.disabled = true;
+  try {
+    await invoke("set_prefs", { checkEveryHours: hours });
+    if (settings) settings.check_every_hours = hours;
+    scheduleAutoCheck();
+  } catch (err) {
+    select.value = previous;
+    toast(String(err), true);
+  } finally {
+    select.disabled = false;
+  }
+};
 
 $("btn-backup-wtf").onclick = async () => {
   if (busy) return;

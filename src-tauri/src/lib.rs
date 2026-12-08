@@ -900,6 +900,10 @@ struct Settings {
     recycle_label: String,
     /// Offline mode and the network switches.
     network: net::Policy,
+    /// How often the automatic update check runs (hours; 0 = each launch).
+    check_every_hours: u32,
+    /// When an update check last ran, in seconds since 1970 (0 = never).
+    last_update_check: u64,
 }
 
 #[tauri::command]
@@ -930,6 +934,8 @@ async fn get_settings(app: State<'_, Shared>) -> Result<Settings, String> {
         self_update: selfupdate::enabled(),
         recycle_label: recycle::label().into(),
         network: st.network.clone(),
+        check_every_hours: st.check_every_hours,
+        last_update_check: st.last_update_check,
     })
 }
 
@@ -1077,8 +1083,22 @@ async fn set_install_path(app: State<'_, Shared>, path: String) -> Result<WowIns
 }
 
 #[tauri::command]
-async fn set_prefs(app: State<'_, Shared>, allow_prerelease: Option<bool>, auto_update: Option<bool>) -> Result<(), String> {
+async fn set_prefs(
+    app: State<'_, Shared>,
+    allow_prerelease: Option<bool>,
+    auto_update: Option<bool>,
+    check_every_hours: Option<u32>,
+) -> Result<(), String> {
+    if let Some(h) = check_every_hours {
+        if !state::CHECK_INTERVALS.contains(&h) {
+            return Err(format!("{h} hours is not one of the check intervals Settings offers"));
+        }
+    }
     change_settings(&app, |st| {
+        if let Some(v) = check_every_hours {
+            st.check_every_hours = v;
+            logi!("check_every_hours = {v}");
+        }
         if let Some(v) = allow_prerelease {
             st.allow_prerelease = v;
             logi!("allow_prerelease = {v}");
@@ -1230,10 +1250,20 @@ async fn scan(app: State<'_, Shared>) -> Result<Vec<Package>, String> {
 /// `at_launch`: the check the app runs by itself when it opens, which the user
 /// can switch off (Settings, Network). Asked for by hand, it always runs.
 #[tauri::command]
-async fn check_updates(app: State<'_, Shared>, at_launch: Option<bool>) -> Result<Vec<Package>, String> {
-    if at_launch.unwrap_or(false) && !app.net.policy().launch_check {
-        logi!("check at launch is switched off");
-        return scan_packages(&app).await;
+async fn check_updates(app: State<'_, Shared>, automatic: Option<bool>) -> Result<Vec<Package>, String> {
+    if automatic.unwrap_or(false) {
+        let (every, last) = {
+            let st = app.state.lock().await;
+            (st.check_every_hours, st.last_update_check)
+        };
+        if !app.net.policy().launch_check {
+            logi!("automatic update check is switched off");
+            return scan_packages(&app).await;
+        }
+        if !state::check_due(every, last, state::now_secs()) {
+            logi!("automatic update check not due yet (every {every} h)");
+            return scan_packages(&app).await;
+        }
     }
     // Before the scan: a fingerprint match changes which addon a folder is.
     refresh_fingerprints(&app).await;
@@ -1242,6 +1272,15 @@ async fn check_updates(app: State<'_, Shared>, at_launch: Option<bool>) -> Resul
     check_all(app.inner().clone(), &mut pkgs, &cat).await;
     let n = pkgs.iter().filter(|p| p.status == "update").count();
     logi!("check: {} packages, {} updates", pkgs.len(), n);
+    // Offline nothing was asked, so the next automatic check is still due.
+    if !app.net.policy().offline {
+        let now = state::now_secs();
+        // The check itself worked: a settings file that cannot be written now
+        // costs only an earlier next check, not this check's results.
+        if let Err(e) = change_settings(&app, move |st| st.last_update_check = now).await {
+            loge!("could not record the time of this update check: {e}");
+        }
+    }
     Ok(pkgs)
 }
 
@@ -1413,6 +1452,68 @@ fn local_identity(st: &AppState, cat: &Catalog, folders: &[AddonFolder]) -> Opti
     Some((chosen.key, version, chosen.catalog_id))
 }
 
+/// What a zip from disk is (its package key and version) and which folders
+/// on disk belong to other packages and must not be replaced: the same
+/// protection as a download of that package. Shared by the install and its
+/// preview, so the preview refuses exactly what the install would.
+fn local_plan(
+    st: &AppState,
+    cat: &Catalog,
+    install: &str,
+    read: &[AddonFolder],
+) -> anyhow::Result<(HashMap<String, String>, String, String)> {
+    let (key, version, catalog_id) =
+        local_identity(st, cat, read).ok_or_else(|| anyhow::anyhow!("zip contains no addon folder"))?;
+    let grouped = catalog_id
+        .and_then(|id| cat.addons.iter().find(|e| e.id == id))
+        .is_some_and(|e| e.group_required_dependencies);
+    let protected = if grouped {
+        let on_disk = wow::scan_addons(Path::new(install));
+        protected_package_folders(st, &build_packages(st, cat, &on_disk), &key)
+    } else {
+        protected_package_folders(st, &[], &key)
+    };
+    Ok((protected, key, version))
+}
+
+/// One folder a zip would install, and what it would replace.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+struct ZipFolder {
+    name: String,
+    /// What is in AddOns under that name now, in words; `None` when nothing is.
+    replaces: Option<String>,
+    /// The folder there now was not installed by AddonForge: replacing it
+    /// deletes it (AUDIT O3), so the preview says so plainly.
+    replaces_unmanaged: bool,
+}
+
+/// What installing a zip would do, worked out the way the install does it
+/// and with nothing changed.
+#[derive(Serialize, Clone, Debug)]
+struct ZipPreview {
+    /// The zip's file name.
+    file: String,
+    /// What it will be listed as in My addons.
+    name: String,
+    version: String,
+    /// It has a TOC for Forever. When not, installing it is a choice to make.
+    forever: bool,
+    folders: Vec<ZipFolder>,
+    /// SHA-256 of the zip as previewed. The install refuses a different file.
+    sha256: String,
+}
+
+/// Describe what is in AddOns under `folder` now, from a scan.
+fn folder_now(pkgs: &[Package], folder: &str) -> Option<(String, bool)> {
+    let p = pkgs.iter().find(|p| p.folders.iter().any(|f| f.eq_ignore_ascii_case(folder)))?;
+    let what = match (&p.from_zip, p.managed) {
+        (Some(zip), _) => format!("{} installed from a zip file ({zip})", p.name),
+        (None, true) => format!("{} installed by AddonForge from {}", p.name, p.source_label.split(" · ").next().unwrap_or("its source")),
+        (None, false) => format!("{}, not installed by AddonForge", p.name),
+    };
+    Some((what, !p.managed))
+}
+
 /// Place a zip from disk that has been staged at `staged`, and work out the
 /// record to save for it. It goes through `install::place_planned`: the same
 /// extraction limits, safety scan, name checks, rollback and placement as a
@@ -1433,18 +1534,7 @@ fn place_local_zip(
         if !allow_non_forever && !read.iter().any(|f| f.supports_forever()) {
             anyhow::bail!("NOT_FOREVER");
         }
-        let (key, version, catalog_id) =
-            local_identity(st, cat, &read).ok_or_else(|| anyhow::anyhow!("zip contains no addon folder"))?;
-        // The same folder protection as a download of that package.
-        let grouped = catalog_id
-            .and_then(|id| cat.addons.iter().find(|e| e.id == id))
-            .is_some_and(|e| e.group_required_dependencies);
-        let protected = if grouped {
-            let on_disk = wow::scan_addons(Path::new(install));
-            protected_package_folders(st, &build_packages(st, cat, &on_disk), &key)
-        } else {
-            protected_package_folders(st, &[], &key)
-        };
+        let (protected, key, version) = local_plan(st, cat, install, &read)?;
         Ok((protected, (key, version)))
     })
     // The whole chain: "extract failed" alone would not say what was wrong.
@@ -1465,7 +1555,12 @@ fn place_local_zip(
 /// extraction limits, the safety scan, rollback and recovery. It is recorded
 /// as managed, with source `local`, which the app never updates. Nothing is
 /// fetched: the only network use is the catalogue, to name the package.
-async fn install_local(app: &App, path: &Path, allow_non_forever: bool) -> Result<(String, Installed), String> {
+async fn install_local(
+    app: &App,
+    path: &Path,
+    allow_non_forever: bool,
+    previewed: Option<&str>,
+) -> Result<(String, Installed), String> {
     let install = current_install(app).await?;
     let addons = addons_dir(&install);
     let cat = catalog_cached(app).await;
@@ -1477,6 +1572,15 @@ async fn install_local(app: &App, path: &Path, allow_non_forever: bool) -> Resul
             .map_err(err)?
             .map_err(|e| format!("{e:#}"))?
     };
+    // Installing what was previewed: the copy must be that same file.
+    if let Some(want) = previewed {
+        let (s, w, n) = (staged.clone(), want.to_string(), file_name.clone());
+        let same = tokio::task::spawn_blocking(move || check_previewed(&s, &w, &n)).await.map_err(err)?;
+        if let Err(e) = same {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
+        }
+    }
     logi!("install from a zip file: {file_name}");
     // From here to the saved state, the addons lock is held and the owners are read
     // from disk, so another copy of the app cannot change them in between.
@@ -1922,9 +2026,96 @@ async fn install_source(
 }
 
 /// Install a zip the user picked or dropped on the window. See `install_local`.
+/// What installing this zip would do, without doing it: the addon it is, the
+/// folders it adds or replaces (and whose they are), whether it is for
+/// Forever, and the hash the install will hold it to. Refuses, with the
+/// install's own words, what the install would refuse.
 #[tauri::command]
-async fn install_zip(app: State<'_, Shared>, path: String, allow_non_forever: Option<bool>) -> Result<Package, String> {
-    let (key, _) = install_local(&app, Path::new(&path), allow_non_forever.unwrap_or(false)).await?;
+async fn preview_zip(app: State<'_, Shared>, path: String) -> Result<ZipPreview, String> {
+    preview_local(&app, Path::new(&path)).await
+}
+
+async fn preview_local(app: &App, path: &Path) -> Result<ZipPreview, String> {
+    let install = current_install(app).await?;
+    let cat = catalog_cached(app).await;
+    let pkgs = scan_packages(app).await?;
+    let st = AppState::load();
+    let src = path.to_path_buf();
+    tokio::task::spawn_blocking(move || preview_zip_file(&src, &downloads_dir(), &install, &st, &cat, &pkgs))
+        .await
+        .map_err(err)?
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// The work of a preview. A copy of `src` is staged in `tmp`, as an install
+/// takes one, and looked into there; both are gone afterwards.
+fn preview_zip_file(
+    src: &Path,
+    tmp: &Path,
+    install: &str,
+    st: &AppState,
+    cat: &Catalog,
+    pkgs: &[Package],
+) -> anyhow::Result<ZipPreview> {
+    let file = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let addons = addons_dir(install);
+    let staged = install::stage_local(src, tmp)?;
+    let looked = (|| {
+        let sha256 = install::sha256_file(&staged)?;
+        install::inspect(&staged, tmp, |found| {
+            let read: Vec<AddonFolder> = found.iter().filter_map(|(p, n)| wow::read_folder(p, n)).collect();
+            let forever = read.iter().any(|f| f.supports_forever());
+            let (protected, key, version) = local_plan(st, cat, install, &read)?;
+            let mut folders = Vec::new();
+            for (_, name) in found {
+                let exists = addons.join(name).exists();
+                // The install's own refusal, before the user is asked anything.
+                if exists {
+                    if let Some(owner) = protected.get(&name.to_ascii_lowercase()) {
+                        anyhow::bail!("cannot replace addon folder {name}: it belongs to {owner}");
+                    }
+                }
+                let now = if exists { folder_now(pkgs, name).or_else(|| Some((format!("a folder named {name}"), true))) } else { None };
+                folders.push(ZipFolder {
+                    name: name.clone(),
+                    replaces_unmanaged: now.as_ref().is_some_and(|(_, unmanaged)| *unmanaged),
+                    replaces: now.map(|(what, _)| what),
+                });
+            }
+            let name = cat
+                .addons
+                .iter()
+                .find(|e| key.strip_prefix("cat:") == Some(e.id.as_str()))
+                .map(|e| e.name.clone())
+                .or_else(|| read.first().map(|f| f.title.clone()))
+                .unwrap_or_else(|| file.clone());
+            Ok(ZipPreview { file: file.clone(), name, version, forever, folders, sha256: sha256.clone() })
+        })
+    })();
+    let _ = std::fs::remove_file(&staged);
+    looked
+}
+
+/// The staged copy is the file that was previewed, or the install stops.
+fn check_previewed(staged: &Path, previewed: &str, file_name: &str) -> Result<(), String> {
+    match install::sha256_file(staged) {
+        Ok(got) if got == previewed => Ok(()),
+        _ => Err(format!(
+            "{file_name} changed after its preview, so nothing was installed. Install it again to see what it holds now."
+        )),
+    }
+}
+
+/// `sha256`: the hash `preview_zip` reported. The install refuses a zip that
+/// changed since. Without it (the command line), no preview is held to.
+#[tauri::command]
+async fn install_zip(
+    app: State<'_, Shared>,
+    path: String,
+    allow_non_forever: Option<bool>,
+    sha256: Option<String>,
+) -> Result<Package, String> {
+    let (key, _) = install_local(&app, Path::new(&path), allow_non_forever.unwrap_or(false), sha256.as_deref()).await?;
     let mut p = refreshed(&app, &key).await?;
     // What CurseForge lists for it, if this run's update check already asked.
     // No request is made here.
@@ -2547,8 +2738,12 @@ pub fn cli(args: &[String]) -> i32 {
             "install-zip" => {
                 let path = args.get(1).filter(|a| !a.starts_with("--")).ok_or("usage: install-zip <file.zip> [--force]")?;
                 let force = args.iter().any(|a| a == "--force");
-                let (key, rec) = install_local(&app, Path::new(path), force).await?;
+                let (key, rec) = install_local(&app, Path::new(path), force, None).await?;
                 Ok(serde_json::json!({ "key": key, "installed": rec }))
+            }
+            "preview-zip" => {
+                let path = args.get(1).ok_or("usage: preview-zip <file.zip>")?;
+                Ok(serde_json::to_value(preview_local(&app, Path::new(path)).await?).unwrap())
             }
             "backup" => Ok(serde_json::to_value(do_backup(&app).await?).unwrap()),
             "search" => {
@@ -2726,6 +2921,7 @@ pub fn run() {
             install_catalog,
             install_source,
             install_github,
+            preview_zip,
             install_zip,
             remove_package,
             open_addons_folder,
@@ -3747,6 +3943,95 @@ mod local_zip_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn a_preview_says_what_a_zip_would_do_and_changes_nothing() {
+        let s = Scratch::new("preview");
+        let zip = s.zip(
+            "NetherSuite-1.2.3.zip",
+            &[("NetherSuite-1.2.3/NetherSuite.toc", nether_toc("1.2.3").as_bytes()), ("NetherSuite-1.2.3/core.lua", b"-- core")],
+        );
+        let st = AppState::default();
+        let cat = Catalog::default();
+        let p = preview_zip_file(&zip, &s.staging, &s.install, &st, &cat, &s.packages(&st, &cat)).unwrap();
+        assert_eq!((p.name.as_str(), p.version.as_str(), p.forever), ("NetherSuite", "1.2.3", true));
+        assert_eq!(p.folders, vec![ZipFolder { name: "NetherSuite".into(), replaces: None, replaces_unmanaged: false }]);
+        assert_eq!(p.sha256, install::sha256_file(&zip).unwrap());
+        assert!(s.addon_folders().is_empty(), "nothing was installed");
+        assert_eq!(s.staged_left(), 0, "the copy and the scratch folder are gone");
+        assert!(zip.exists(), "the user's file is untouched");
+    }
+
+    #[test]
+    fn a_preview_names_what_would_be_replaced_and_whose_it_is() {
+        let s = Scratch::new("preview-replace");
+        // A folder the user put there by hand.
+        fs::create_dir_all(s.addons().join("Bagger")).unwrap();
+        fs::write(s.addons().join("Bagger").join("Bagger.toc"), "## Interface: 16001\n## Title: Bagger\n").unwrap();
+        let mut st = AppState::default();
+        let cat = Catalog::default();
+        // And one AddonForge installed from an earlier zip.
+        let first = s.zip("NetherSuite-1.0.zip", &[("NetherSuite/NetherSuite.toc", nether_toc("1.0").as_bytes())]);
+        let (key, rec) = s.install(&first, &st, &cat, false).unwrap();
+        record_install(&mut st, &key, &rec);
+        let zip = s.zip(
+            "Both.zip",
+            &[
+                ("NetherSuite/NetherSuite.toc", nether_toc("1.1").as_bytes()),
+                ("Bagger/Bagger.toc", b"## Interface: 16001\n## Title: Bagger\n## Version: 2\n"),
+            ],
+        );
+        let p = preview_zip_file(&zip, &s.staging, &s.install, &st, &cat, &s.packages(&st, &cat)).unwrap();
+        let by_name = |n: &str| p.folders.iter().find(|f| f.name == n).unwrap().clone();
+        let nether = by_name("NetherSuite");
+        assert!(nether.replaces.as_deref().unwrap().contains("installed from a zip file (NetherSuite-1.0.zip)"), "{nether:?}");
+        assert!(!nether.replaces_unmanaged);
+        let bagger = by_name("Bagger");
+        assert!(bagger.replaces.as_deref().unwrap().contains("not installed by AddonForge"), "{bagger:?}");
+        assert!(bagger.replaces_unmanaged, "replacing it deletes it, and the preview says so");
+    }
+
+    #[test]
+    fn a_preview_refuses_what_the_install_would_and_leaves_nothing_behind() {
+        let s = Scratch::new("preview-refuse");
+        let st = AppState::default();
+        let cat = Catalog::default();
+        let evil = s.zip("Evil.zip", &[("Evil/Evil.toc", b"## Interface: 16001\n"), ("Evil/helper.exe", b"MZ\x90\0")]);
+        let err = preview_zip_file(&evil, &s.staging, &s.install, &st, &cat, &[]).unwrap_err().to_string();
+        assert!(err.contains("SAFETY"), "{err}");
+        assert_eq!(s.staged_left(), 0);
+        // No Forever TOC is not a refusal: the preview reports it for the user to decide.
+        let classic = s.zip("Classic.zip", &[("Classic/Classic.toc", b"## Interface: 11508\n## Title: Classic\n")]);
+        let p = preview_zip_file(&classic, &s.staging, &s.install, &st, &cat, &[]).unwrap();
+        assert!(!p.forever);
+        // A folder another installed package owns.
+        let mut owned = AppState::default();
+        owned.installed.insert(
+            "github:a/Shared".into(),
+            Installed { source: "github".into(), source_id: "a/Shared".into(), version: "1".into(), folders: vec!["Shared".into()], installed_at: 1 },
+        );
+        fs::create_dir_all(s.addons().join("Shared")).unwrap();
+        fs::write(s.addons().join("Shared").join("Shared.toc"), "## Interface: 16001\n").unwrap();
+        let toc: &[u8] = b"## Interface: 16001\n";
+        let other = s.zip("Mine.zip", &[("Mine/Mine.toc", toc), ("Shared/Shared.toc", toc)]);
+        let err = preview_zip_file(&other, &s.staging, &s.install, &owned, &cat, &[]).unwrap_err().to_string();
+        assert!(err.starts_with("cannot replace addon folder Shared: it belongs to github:a/Shared"), "{err}");
+        assert_eq!(s.staged_left(), 0);
+        // The install refuses the same zip in the same words.
+        let installed = s.install(&other, &owned, &cat, false).unwrap_err();
+        assert!(installed.contains("cannot replace addon folder Shared: it belongs to github:a/Shared"), "{installed}");
+    }
+
+    #[test]
+    fn an_install_holds_the_zip_to_its_preview() {
+        let s = Scratch::new("preview-hash");
+        let zip = s.zip("A.zip", &[("A/A.toc", b"## Interface: 16001\n")]);
+        let previewed = install::sha256_file(&zip).unwrap();
+        assert_eq!(check_previewed(&zip, &previewed, "A.zip"), Ok(()));
+        let changed = s.zip("A.zip", &[("A/A.toc", b"## Interface: 16001\n## Version: 2\n")]);
+        let err = check_previewed(&changed, &previewed, "A.zip").unwrap_err();
+        assert!(err.starts_with("A.zip changed after its preview"), "{err}");
     }
 
     fn nether_toc(version: &str) -> String {

@@ -43,12 +43,38 @@ fn encode_png(img: image::DynamicImage) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Bounds for icon files read from addon folders (AUDIT O7). A real
+/// `IconTexture` is 64 px or so; these only stop a file built to make the icon
+/// scan use gigabytes of memory.
+const LOCAL_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const LOCAL_MAX_SIDE: u32 = 4096;
+
+/// Width and height from a BLP header (BLP0, BLP1 and BLP2 all keep them at
+/// bytes 12..20), read before `image-blp` is let near the file.
+fn blp_size(path: &Path) -> anyhow::Result<(u32, u32)> {
+    use std::io::Read as _;
+    let mut head = [0u8; 20];
+    fs::File::open(path)?.read_exact(&mut head)?;
+    if !matches!(&head[..4], b"BLP0" | b"BLP1" | b"BLP2") {
+        anyhow::bail!("not a BLP file");
+    }
+    let le = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    Ok((le(12), le(16)))
+}
+
 fn decode_file(path: &Path) -> anyhow::Result<image::DynamicImage> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    if fs::metadata(path)?.len() > LOCAL_MAX_BYTES {
+        anyhow::bail!("icon file is larger than {} MB", LOCAL_MAX_BYTES >> 20);
+    }
     if ext == "blp" {
+        let (w, h) = blp_size(path)?;
+        if w == 0 || h == 0 || w > LOCAL_MAX_SIDE || h > LOCAL_MAX_SIDE {
+            anyhow::bail!("blp: {w}x{h} is outside the {LOCAL_MAX_SIDE} px limit");
+        }
         let blp = image_blp::parser::load_blp(path).map_err(|e| anyhow::anyhow!("blp: {e:?}"))?;
         let old = image_blp::convert::blp_to_image(&blp, 0).map_err(|e| anyhow::anyhow!("blp convert: {e:?}"))?;
         // image-blp uses an older `image` crate; hand the pixels over by value.
@@ -57,7 +83,14 @@ fn decode_file(path: &Path) -> anyhow::Result<image::DynamicImage> {
         let ours = image::RgbaImage::from_raw(w, h, rgba.into_raw()).ok_or_else(|| anyhow::anyhow!("blp: bad buffer"))?;
         return Ok(image::DynamicImage::ImageRgba8(ours));
     }
-    Ok(image::open(path)?)
+    // TGA has no signature to guess from, so the extension names the format.
+    let format = match ext.as_str() {
+        "tga" => Some(image::ImageFormat::Tga),
+        "png" => Some(image::ImageFormat::Png),
+        _ => None,
+    };
+    decode_limited(&fs::read(path)?, LOCAL_MAX_SIDE, format)
+        .ok_or_else(|| anyhow::anyhow!("icon could not be decoded within the {LOCAL_MAX_SIDE} px limit"))
 }
 
 /// Resolve `## IconTexture` to a file inside the install, if it points at one.
@@ -98,11 +131,16 @@ pub fn resolve_texture(install: &Path, texture: &str) -> Option<PathBuf> {
 /// not bound the pixels: a small PNG can declare a size that needs gigabytes
 /// to decode, so the dimensions and the allocation are limited too.
 fn decode_remote(bytes: &[u8]) -> Option<image::DynamicImage> {
-    decode_limited(bytes, REMOTE_MAX_SIDE)
+    decode_limited(bytes, REMOTE_MAX_SIDE, None)
 }
 
-fn decode_limited(bytes: &[u8], max_side: u32) -> Option<image::DynamicImage> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+/// Decode with the dimensions and the allocation limited. `format` when the
+/// caller knows it; otherwise it is guessed from the bytes.
+fn decode_limited(bytes: &[u8], max_side: u32, format: Option<image::ImageFormat>) -> Option<image::DynamicImage> {
+    let mut reader = match format {
+        Some(f) => image::ImageReader::with_format(std::io::Cursor::new(bytes), f),
+        None => image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?,
+    };
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(max_side);
     limits.max_image_height = Some(max_side);
@@ -671,10 +709,55 @@ mod decode_tests {
     #[test]
     fn an_image_past_the_size_limit_is_refused_before_decoding() {
         let bytes = png(100, 40);
-        assert!(decode_limited(&bytes, 128).is_some());
-        assert!(decode_limited(&bytes, 64).is_none(), "width 100 is past a 64 px limit");
-        assert!(decode_limited(&png(40, 100), 64).is_none(), "height is limited too");
+        assert!(decode_limited(&bytes, 128, None).is_some());
+        assert!(decode_limited(&bytes, 64, None).is_none(), "width 100 is past a 64 px limit");
+        assert!(decode_limited(&png(40, 100), 64, None).is_none(), "height is limited too");
         assert!(decode_remote(b"not an image").is_none());
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("af-icon-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An uncompressed 32-bit TGA header declaring `w` x `h`, with `pixels` bytes after it.
+    fn tga(w: u16, h: u16, pixels: usize) -> Vec<u8> {
+        let mut out = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&[32, 8]);
+        out.resize(out.len() + pixels, 0xff);
+        out
+    }
+
+    #[test]
+    fn icon_files_in_addon_folders_are_decoded_within_limits() {
+        let dir = scratch("local");
+        // An ordinary 64 px TGA icon still decodes (TGA has no signature: the extension says what it is).
+        fs::write(dir.join("icon.tga"), tga(64, 64, 64 * 64 * 4)).unwrap();
+        assert_eq!(decode_file(&dir.join("icon.tga")).map(|i| (i.width(), i.height())).ok(), Some((64, 64)));
+        // A few bytes declaring 60000 x 60000 (about 14 GB of pixels) are refused
+        // on the header, before anything that size is allocated.
+        fs::write(dir.join("huge.tga"), tga(60000, 60000, 16)).unwrap();
+        assert!(decode_file(&dir.join("huge.tga")).is_err());
+        // Same for a PNG, and for a BLP, whose decoder is not ours: its header is read first.
+        fs::write(dir.join("wide.png"), png(LOCAL_MAX_SIDE + 1, 1)).unwrap();
+        assert!(decode_file(&dir.join("wide.png")).is_err());
+        let mut blp = b"BLP2".to_vec();
+        blp.extend_from_slice(&[1, 0, 0, 0, 2, 8, 7, 1]);
+        blp.extend_from_slice(&60000u32.to_le_bytes());
+        blp.extend_from_slice(&60000u32.to_le_bytes());
+        fs::write(dir.join("huge.blp"), &blp).unwrap();
+        let err = decode_file(&dir.join("huge.blp")).unwrap_err().to_string();
+        assert!(err.contains("60000x60000"), "{err}");
+        assert_eq!(blp_size(&dir.join("huge.blp")).unwrap(), (60000, 60000));
+        // A file past the byte limit is not read at all.
+        let big = fs::File::create(dir.join("big.tga")).unwrap();
+        big.set_len(LOCAL_MAX_BYTES + 1).unwrap();
+        assert!(decode_file(&dir.join("big.tga")).unwrap_err().to_string().contains("larger than"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

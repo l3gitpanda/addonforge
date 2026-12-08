@@ -33,7 +33,7 @@ On top of that there is a **catalogue**: [`catalog/forever.json`](catalog/foreve
 - Finds your WoW: Forever install and lists every addon in it, grouped properly (BigWigs and its twelve zone folders are one row).
 - Checks for updates in parallel, straight from where each author publishes.
 - Installs from the catalogue, from **any GitHub repo** you paste in, or from a **CurseForge search** covering every Forever addon they list (with your own CurseForge API key, added in Settings).
-- Installs a **zip you downloaded yourself** (Install from zip… in My addons, or drop it on the window), with the same safety checks as a download. That is the way in for addons whose authors allow only CurseForge's own app. AddonForge keeps track of them but never updates them; it still tells you when CurseForge lists a newer version.
+- Installs a **zip you downloaded yourself** (Install from zip… in My addons, or drop it on the window), with the same safety checks as a download. It shows first which folders the zip adds or replaces, and whose they are, and installs only that same file. That is the way in for addons whose authors allow only CurseForge's own app. AddonForge keeps track of them but never updates them; it still tells you when CurseForge lists a newer version.
 - Tells you when an addon is missing a required dependency, with a one-click install if the catalogue knows it.
 - Pin an addon to hold it at its current version. Ignore one to hide it.
 - Optional pre-release toggle for authors who only ship Forever builds as betas.

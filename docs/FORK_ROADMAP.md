@@ -52,6 +52,13 @@ Last updated: 13 November 2026.
   Network section with the switches and an in-memory activity list; there is
   `--cli network`. After it: `cargo test` 157 passed, 2 ignored; UI checks
   pass; security check OK. Merged as PR #7.
+- Tenth change, branch `small-leftovers`: icon files from addon folders are
+  decoded within limits (AUDIT O7); the network activity list counts the
+  bytes actually read from each reply; the automatic update check can run at
+  most every 6 h, 12 h, a day or a week (and again while the app stays open);
+  a zip is previewed (folders added or replaced, and whose) before it is
+  installed, and the install is held to the previewed file. After it:
+  `cargo test` 178 passed, 2 ignored.
 - Ninth change, branch `download-integrity`: **downloads are checked against
   the hash their source publishes** (AUDIT O2): CurseForge SHA-1, GitHub
   SHA-256, WoWInterface MD5; a mismatch is deleted and refused. And the
@@ -155,8 +162,8 @@ Settings, Network, or all of it with offline mode.
 | Offline mode, enforced in Rust | **Tested** | `net::Net` refuses every request before a connection is opened (`gate_tests::offline_mode_opens_no_connection`). The update check skips every row with a "Not checked" note and asks nothing (`network_gate_tests`); the catalogue is the built-in copy; zip installs, removal and backups need no network. CLI run: check, install and search all refused with one sentence. Window: screenshot only. |
 | Optional startup requests | **Tested** | Catalogue refresh, download totals and the update check at launch each have a switch. The self-update check has none: it is dormant (no channel) and only offline mode governs it. |
 | Per-provider network permissions | **Tested** | CurseForge, GitHub (including README and release notes), WoWInterface, Tukui. A site that is off keeps its images off too. A switched-off source is not swapped for another one: an addon whose source is off says so rather than silently updating from somewhere else. |
-| Network activity log and dashboard | Implemented | In memory only: the last 300 requests, redirect hops and refusals with purpose, host, path (no query) and outcome, plus counts per purpose, in Settings, Network. Not a full dashboard: no byte counts, nothing kept across sessions. |
-| Update-check frequency | Not started | Today: at launch (switchable) and by hand. |
+| Network activity log and dashboard | Implemented | In memory only: the last 300 requests, redirect hops and refusals with purpose, host, path (no query) and outcome, plus counts per purpose, and the bytes actually read from each reply and per purpose (counted as bodies are read, not taken from Content-Length), in Settings, Network. Not kept across sessions. |
+| Update-check frequency | **Tested** | Each launch (default), or at most every 6 h, 12 h, a day or a week, and again while the app stays open once the interval has passed. The core decides (`state::check_due`); a check by hand always runs. Window checked by screenshot (the skipped launch names the next check). |
 | Optional remote images | **Tested** | One switch for avatars, catalogue icons and README pictures (AUDIT O8). Cached images still show; nothing is fetched. |
 | Response size limits | **Tested** | `net.rs`; every reply body capped (AUDIT N1), remote image decoding limited (N2). |
 | Credentials in the OS store | **Tested** for the CurseForge key | Unit test on an in-memory store; a round trip through the real Windows Credential Manager (`cargo test -- --ignored real_credential_store`). macOS Keychain path compiles on paper only: not built or run. |
@@ -267,6 +274,6 @@ add or replace and asks before installing.
 8. Phase Two: the provider trait in `sources/` (search, metadata, resolve,
    download headers, published hash, limits), replacing the `match` per
    operation; then GitLab, Codeberg or HTTPS-archive sources on top of it.
-9. Left over, small: update-check frequency; byte counts in the network
-   activity list; a preview of the folders a zip will add or replace (from
-   upstream's `2f79b0a`).
+9. ~~Left over, small: update-check frequency; byte counts in the network
+   activity list; a zip preview.~~ Done on branch `small-leftovers`, with
+   AUDIT O7.

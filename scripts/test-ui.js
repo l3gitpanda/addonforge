@@ -567,15 +567,45 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   run(`settings = { recycle_label: 'Recycle Bin' }; packages = []; catalog = []; curse.rows = [{ id: 990001, name: 'NetherSuite', installed: false, installable: false, link_reason: 'author' }];
     activeFilter = 'all'; $('installed-filter').value = ''; $('show-ignored').checked = true; busy = false;`);
   const zipCalls = () => invokeCalls.filter((c) => c.command === 'install_zip').map((c) => c.args);
-  const zipAnswer = (command, args) => command === 'install_zip'
-    ? Promise.resolve({ ...zipRow, key: 'k:' + args.path, name: args.path.split(/[\\/]/).pop().replace(/\.zip$/i, '') })
-    : command === 'scan' ? Promise.resolve([]) : Promise.resolve([]);
-  invokeReply = (command, args) => command === 'install_zip' ? Promise.resolve({ ...zipRow }) : command === 'scan' ? Promise.resolve([{ ...zipRow, status: 'unknown' }]) : Promise.resolve([]);
+  const previewCalls = () => invokeCalls.filter((c) => c.command === 'preview_zip').map((c) => c.args);
+  // What preview_zip answers: the same checks as the install, nothing changed.
+  const preview = (path, extra = {}) => ({
+    file: path.split(/[\\/]/).pop(), name: 'NetherSuite', version: '1.2.3', forever: true, sha256: 'abc',
+    folders: [{ name: 'NetherSuite', replaces: null, replaces_unmanaged: false }], ...extra,
+  });
+  /// Answer each preview dialog as it opens until `promise` settles; returns what each one said.
+  async function answering(promise, yes = true) {
+    const seen = [];
+    let settled = false;
+    promise.then(() => { settled = true; }, () => { settled = true; });
+    while (!settled) {
+      await new Promise((r) => setTimeout(r, 0));
+      const button = element(yes ? 'modal-yes' : 'modal-no');
+      if (typeof button.onclick === 'function') {
+        seen.push({ html: element('modal-text').innerHTML, yes: element('modal-yes').textContent });
+        button.onclick();
+      }
+    }
+    await promise;
+    return seen;
+  }
+  const zipAnswer = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
+    : command === 'install_zip' ? Promise.resolve({ ...zipRow, key: 'k:' + args.path, name: args.path.split(/[\\/]/).pop().replace(/\.zip$/i, '') })
+    : Promise.resolve([]);
+  invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
+    : command === 'install_zip' ? Promise.resolve({ ...zipRow })
+    : command === 'scan' ? Promise.resolve([{ ...zipRow, status: 'unknown' }]) : Promise.resolve([]);
   dialogReply = () => Promise.resolve(['C:\\Users\\x\\Downloads\\NetherSuite-1.2.3.zip']);
-  await element('btn-install-zip').onclick();
+  let seen = await answering(element('btn-install-zip').onclick());
   assert.deepEqual(JSON.parse(JSON.stringify(dialogCalls.at(-1).filters)), [{ name: 'Zip archive', extensions: ['zip'] }]);
   assert.equal(dialogCalls.at(-1).directory, false);
-  assert.deepEqual(JSON.parse(JSON.stringify(zipCalls())), [{ path: 'C:\\Users\\x\\Downloads\\NetherSuite-1.2.3.zip', allowNonForever: false }]);
+  // Previewed first, asked, then installed: that file, held to its hash.
+  assert.deepEqual(JSON.parse(JSON.stringify(previewCalls())), [{ path: 'C:\\Users\\x\\Downloads\\NetherSuite-1.2.3.zip' }]);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0].html, /Install <b>NetherSuite<\/b> 1\.2\.3 from <b>NetherSuite-1\.2\.3\.zip<\/b>\?/);
+  assert.match(seen[0].html, /<li>Adds <b>NetherSuite<\/b><\/li>/);
+  assert.equal(seen[0].yes, 'Install');
+  assert.deepEqual(JSON.parse(JSON.stringify(zipCalls())), [{ path: 'C:\\Users\\x\\Downloads\\NetherSuite-1.2.3.zip', allowNonForever: false, sha256: 'abc' }]);
   assert.match(element('toast').textContent, /^Installed NetherSuite 1\.2\.3 from a zip file\. AddonForge won't update it/);
   assert.doesNotMatch(element('toast').className, /bad/);
   assert.equal(run('busy'), false, 'An install from a zip releases the interface');
@@ -600,33 +630,48 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   dialogReply = () => Promise.resolve(null);
   await element('btn-install-zip').onclick();
   assert.equal(invokeCalls.length, beforeCancel);
-  // No Forever TOC: asked first, as for a download; "Install anyway" sends it again with consent.
-  invokeReply = (command, args) => command === 'install_zip'
-    ? (args.allowNonForever ? Promise.resolve({ ...zipRow, name: 'Classic', installed_version: null }) : Promise.reject('NOT_FOREVER'))
+  // What it replaces, and whose it is; a folder AddonForge did not install is said to be deleted. Names are escaped.
+  invokeReply = (command, args) => command === 'preview_zip'
+    ? Promise.resolve(preview(args.path, { folders: [
+        { name: 'Bag<x>', replaces: 'Bagger, not installed by AddonForge', replaces_unmanaged: true },
+        { name: 'NetherSuite', replaces: 'NetherSuite installed by AddonForge from GitHub', replaces_unmanaged: false },
+      ] }))
     : Promise.resolve([]);
-  const asking = run(`installZips(['D:/zips/Classic.zip'])`);
-  await new Promise((r) => setTimeout(r, 0));
-  assert.match(element('modal-text').innerHTML, /<b>Classic\.zip<\/b> has no Forever TOC/);
-  element('modal-yes').onclick();
-  await asking;
-  assert.deepEqual(zipCalls().slice(-2).map((a) => a.allowNonForever), [false, true]);
-  assert.match(element('toast').textContent, /^Installed Classic from a zip file/);
-  // Declining installs nothing and says nothing more.
   element('toast').textContent = '';
-  const declining = run(`installZips(['D:/zips/Classic.zip'])`);
-  await new Promise((r) => setTimeout(r, 0));
-  element('modal-no').onclick();
-  await declining;
-  assert.equal(zipCalls().at(-1).allowNonForever, false);
+  let installsBefore = zipCalls().length;
+  seen = await answering(run(`installZips(['D:/zips/Both.zip'])`), false);
+  assert.match(seen[0].html, /Replaces <b>Bag&lt;x&gt;<\/b> <span class="muted">\(now: Bagger, not installed by AddonForge\)\. The folder there now is deleted, not moved to the Recycle Bin\.<\/span>/);
+  assert.match(seen[0].html, /Replaces <b>NetherSuite<\/b> <span class="muted">\(now: NetherSuite installed by AddonForge from GitHub\)\.<\/span>/);
+  assert.doesNotMatch(seen[0].html, /<x>/);
+  // Declining installs nothing and says nothing more.
+  assert.equal(zipCalls().length, installsBefore, 'declined at the preview: no install');
   assert.equal(element('toast').textContent, '');
-  // A zip the core refuses says why, in the app's words.
-  invokeReply = (command) => command === 'install_zip'
+  // No Forever TOC: said in the same question, and "Install anyway" is the consent.
+  invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path, { name: 'Classic', version: '', forever: false }))
+    : command === 'install_zip' ? Promise.resolve({ ...zipRow, name: 'Classic', installed_version: null })
+    : Promise.resolve([]);
+  seen = await answering(run(`installZips(['D:/zips/Classic.zip'])`));
+  assert.match(seen[0].html, /no Forever TOC/);
+  assert.equal(seen[0].yes, 'Install anyway');
+  assert.equal(zipCalls().at(-1).allowNonForever, true);
+  assert.match(element('toast').textContent, /^Installed Classic from a zip file/);
+  // A zip the preview refuses says why, in the app's words, and asks nothing.
+  invokeReply = (command) => command === 'preview_zip'
     ? Promise.reject('SAFETY: refused, the zip contains an executable file (Evil/helper.exe) which no WoW addon needs')
     : Promise.resolve([]);
-  await run(`installZips(['D:/zips/Evil.zip'])`);
+  installsBefore = zipCalls().length;
+  seen = await answering(run(`installZips(['D:/zips/Evil.zip'])`));
+  assert.equal(seen.length, 0, 'nothing to ask');
+  assert.equal(zipCalls().length, installsBefore);
   assert.match(element('toast').textContent, /^Not installed: Evil\.zip: Refused for safety: the zip contains an executable file/);
   assert.match(element('toast').className, /bad/);
   assert.equal(run('busy'), false);
+  // The file changed between the preview and the install: the core refuses it.
+  invokeReply = (command, args) => command === 'preview_zip' ? Promise.resolve(preview(args.path))
+    : command === 'install_zip' ? Promise.reject('Swap.zip changed after its preview, so nothing was installed. Install it again to see what it holds now.')
+    : Promise.resolve([]);
+  await answering(run(`installZips(['D:/zips/Swap.zip'])`));
+  assert.match(element('toast').textContent, /Not installed: Swap\.zip: Swap\.zip changed after its preview/);
 
   // Dragging files over the window: the overlay shows only when a zip is among them.
   let dropShown = null;
@@ -638,12 +683,13 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   assert.equal(dropShown, true);
   tauriListeners['tauri://drag-leave']({ payload: null });
   assert.equal(dropShown, false);
-  // A drop installs the zips, one after another, and leaves everything else alone.
+  // A drop previews and installs the zips, one after another, and leaves everything else alone.
   invokeReply = zipAnswer;
   const dropStart = zipCalls().length;
   dropShown = true;
-  await tauriListeners['tauri://drag-drop']({ payload: { paths: ['C:/x/notes.txt', 'C:/x/Pack.ZIP', 'C:/x/Other.zip'], position: { x: 1, y: 1 } } });
+  seen = await answering(tauriListeners['tauri://drag-drop']({ payload: { paths: ['C:/x/notes.txt', 'C:/x/Pack.ZIP', 'C:/x/Other.zip'], position: { x: 1, y: 1 } } }));
   assert.equal(dropShown, false);
+  assert.equal(seen.length, 2, 'one question per zip');
   assert.deepEqual(zipCalls().slice(dropStart).map((a) => a.path), ['C:/x/Pack.ZIP', 'C:/x/Other.zip']);
   assert.match(element('toast').textContent, /^Installed 2 addons from zip files\. AddonForge won't update them\. 1 file was not a \.zip and left alone/);
   assert.doesNotMatch(element('toast').className, /bad/);
@@ -713,31 +759,92 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   run(`settings.network = { ...settings.network, offline: false }`);
   invokeReply = (command) => Promise.resolve(command === 'check_updates' ? [] : []);
   assert.equal(await run('launchCheck()'), true);
-  assert.equal(JSON.stringify(invokeCalls.filter((c) => c.command === 'check_updates').at(-1).args), '{"atLaunch":true}');
+  assert.equal(JSON.stringify(invokeCalls.filter((c) => c.command === 'check_updates').at(-1).args), '{"automatic":true}');
   await run('checkUpdates()');
-  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"atLaunch":false}', 'Asked for by hand, the check is not the launch check');
-  // The Check button's click event never reaches the core as `atLaunch`.
+  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"automatic":false}', 'Asked for by hand, the check is not the launch check');
+  // The Check button's click event never reaches the core as `automatic`.
   await element('btn-check').onclick({ type: 'click', target: element('btn-check') });
   assert.equal(invokeCalls.at(-1).command, 'check_updates');
-  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"atLaunch":false}', 'A click is a check by hand');
+  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"automatic":false}', 'A click is a check by hand');
   await run(`checkUpdates({ type: 'click' })`);
-  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"atLaunch":false}', 'Anything but true is not the launch check');
+  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"automatic":false}', 'Anything but true is not the launch check');
   run(`settings.network = { ...settings.network, offline: true }`);
   await run('checkUpdates()');
   assert.equal(element('toast').textContent, 'Offline mode is on, so nothing was checked.');
   run(`settings.network = { ...settings.network, offline: false }`);
 
+  // How often: within the interval a launch asks nothing, says when the next
+  // check is, and leaves a timer for it; once due it checks.
+  const hour = 3600;
+  const nowSecs = () => Math.floor(Date.now() / 1000);
+  run(`settings.check_every_hours = 6; settings.last_update_check = ${nowSecs() - hour};`);
+  checks = checksBefore();
+  assert.equal(await run('launchCheck()'), false);
+  assert.equal(checksBefore(), checks, 'Not due: no check');
+  assert.match(element('last-checked').textContent, /^Checked .+; next check after .+/);
+  assert.notEqual(run('autoCheckTimer'), null, 'the next check is scheduled');
+  run(`settings.last_update_check = ${nowSecs() - 7 * hour};`);
+  assert.equal(await run('launchCheck()'), true, 'Due: it checks');
+  assert.equal(JSON.stringify(invokeCalls.at(-1).args), '{"automatic":true}');
+  assert.ok(run('settings.last_update_check') >= nowSecs() - 5, 'the check is remembered for the next one');
+  // A check while the app stays open: quiet when it finds nothing, heard when it finds an update.
+  run(`settings.last_update_check = ${nowSecs() - 7 * hour};`);
+  element('toast').textContent = 'unchanged';
+  invokeReply = (command) => Promise.resolve(command === 'check_updates' ? [] : []);
+  assert.equal(await run('autoCheck()'), true);
+  assert.equal(element('toast').textContent, 'unchanged', 'nothing found, nothing said');
+  run(`settings.last_update_check = ${nowSecs() - 7 * hour};`);
+  invokeReply = (command) => Promise.resolve(command === 'check_updates'
+    ? [{ key: 'u', name: 'U', folders: ['U'], source: true, status: 'update', supports_forever: true, missing_deps: [] }] : []);
+  await run('autoCheck()');
+  assert.equal(element('toast').textContent, '1 update available');
+  // A check that fails is tried again later: a background check must not stop
+  // for the rest of the session because one attempt failed.
+  run(`settings.check_every_hours = 6; settings.last_update_check = ${nowSecs() - 7 * hour}; clearTimeout(autoCheckTimer); autoCheckTimer = null;`);
+  invokeReply = (command) => command === 'check_updates' ? Promise.reject('could not read the AddOns folder') : Promise.resolve([]);
+  await run('autoCheck()');
+  assert.match(element('toast').textContent, /could not read the AddOns folder/);
+  assert.notEqual(run('autoCheckTimer'), null, 'a failed automatic check leaves the next try scheduled');
+  const wait = [];
+  const realSetTimeout = context.setTimeout;
+  context.setTimeout = (fn, ms) => { wait.push(ms); return realSetTimeout(() => {}, 0); };
+  run('scheduleAutoCheck(RETRY_AFTER_FAILURE)');
+  context.setTimeout = realSetTimeout;
+  assert.equal(wait.at(-1), 15 * 60 * 1000, 'not sooner than 15 minutes, even though the check is overdue');
+  // Every launch (no interval) never leaves a timer; offline or switched off neither.
+  run(`settings.check_every_hours = 0; scheduleAutoCheck();`);
+  assert.equal(run('autoCheckTimer'), null);
+  run(`settings.check_every_hours = 24; settings.network = { ...settings.network, offline: true }; scheduleAutoCheck();`);
+  assert.equal(run('autoCheckTimer'), null);
+  run(`settings.network = { ...settings.network, offline: false };`);
+  // The setting is saved through the core; a refusal puts the old choice back.
+  element('pref-check-every').value = '168';
+  invokeReply = () => Promise.resolve();
+  await element('pref-check-every').onchange();
+  assert.equal(JSON.stringify(invokeCalls.at(-1)), '{"command":"set_prefs","args":{"checkEveryHours":168}}');
+  assert.equal(run('settings.check_every_hours'), 168);
+  element('pref-check-every').value = '5';
+  invokeReply = () => Promise.reject('5 hours is not one of the check intervals Settings offers');
+  await element('pref-check-every').onchange();
+  assert.equal(element('pref-check-every').value, '168');
+  assert.equal(run('settings.check_every_hours'), 168);
+  run(`settings.check_every_hours = 0; scheduleAutoCheck();`);
+
   // The activity list: escaped, newest first as the core sends it, refusals marked.
   run(`renderActivity({ entries: [
       { at: 0, purpose: 'images', host: 'evil.example', path: '/<img src=x>', outcome: 'refused', detail: 'host not allowed' },
-      { at: 0, purpose: 'github', host: 'github.com', path: '/o/r/releases/latest/download/release.json', outcome: '302', detail: 'redirected to release-assets.githubusercontent.com' }
-    ], counts: [{ purpose: 'github', sent: 2, refused: 0 }, { purpose: 'images', sent: 0, refused: 1 }] })`);
+      { at: 0, purpose: 'github', host: 'github.com', path: '/o/r/releases/latest/download/release.json', outcome: '302', detail: 'redirected to release-assets.githubusercontent.com', bytes: 0 },
+      { at: 0, purpose: 'github', host: 'release-assets.githubusercontent.com', path: '/a.zip', outcome: '200', detail: '', bytes: 4614000 }
+    ], counts: [{ purpose: 'github', sent: 2, refused: 0, bytes: 4614000 }, { purpose: 'images', sent: 0, refused: 1, bytes: 0 }] })`);
   const activity = element('net-activity-list').innerHTML;
   assert.match(activity, /\/&lt;img src=x&gt;/);
   assert.doesNotMatch(activity, /<img/);
   assert.match(activity, /net-row refused/);
   assert.ok(activity.indexOf('evil.example') < activity.indexOf('github.com'));
-  assert.equal(element('net-activity-sum').textContent, '2 sent, 1 refused: GitHub 2 · Images 0 (1 refused)');
+  assert.match(activity, /<span class="b">4\.4 MB<\/span>/, 'a reply shows how much was read from it');
+  assert.match(activity, /<span class="b"><\/span><span class="o">302/, 'a redirect read nothing and shows no size');
+  assert.equal(element('net-activity-sum').textContent, '2 sent, 1 refused, 4.4 MB received: GitHub 2 (4.4 MB) · Images 0, 1 refused');
+  assert.deepEqual(['0 B', '512 B', '3.4 KB', '48 KB', '1.5 MB'], [0, 512, 3482, 49152, 1572864].map((n) => run(`formatBytes(${n})`)));
   run(`renderActivity({ entries: [], counts: [] })`);
   assert.equal(element('net-activity-sum').textContent, 'Nothing sent or refused yet.');
 
@@ -746,6 +853,6 @@ assert.ok(parseFloat(menu.style.right) >= 12, 'Options stay inside the right edg
   assert.match(mismatch, /^Refused: the downloaded file does not match the SHA-1/);
   assert.doesNotMatch(mismatch, /HASH_MISMATCH/);
 
-  run('clearTimeout(toastTimer); clearTimeout(curse.timer)');
+  run('clearTimeout(toastTimer); clearTimeout(curse.timer); clearTimeout(autoCheckTimer)');
   console.log('UI checks passed: counts, eligible updates, failure priority and retry, filters, search, escaping, empty states, modal focus and cancellation, sort direction and remote pagination, saved preferences, backups and folder actions, CurseForge-only rows, reversible removal, the CurseForge API key, self-update being off without a channel, installing from a zip by dialog or drop, and the network settings, launch check and activity list.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
